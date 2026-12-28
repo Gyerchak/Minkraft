@@ -52,8 +52,27 @@ class Server {
                   "test-world", "--plugin", plugin.c_str(), static_cast<char *>(nullptr));
             _exit(127);
         }
-        // Give the child time to open its filesystem journal and listener before constructing clients.
-        std::this_thread::sleep_for(150ms);
+        // Cold starts on a busy machine can exceed any fixed delay. Wait for
+        // the actual listener before constructing our non-retrying clients.
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_port = htons(port);
+        for (int i = 0; i < 500; ++i) {
+            if (waitpid(child_, nullptr, WNOHANG) == child_)
+                throw std::runtime_error("Server exited before opening its listener");
+            int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (fd >= 0) {
+                bool connected = connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0;
+                close(fd);
+                if (connected)
+                    return;
+            }
+            std::this_thread::sleep_for(10ms);
+        }
+        kill(child_, SIGTERM);
+        waitpid(child_, nullptr, 0);
+        throw std::runtime_error("Timed out waiting for the server listener");
     }
 
     Server(const Server &) = delete;
@@ -103,7 +122,8 @@ void run(const char *executable, const std::string &directory) {
                 if (predicate())
                     return;
             }
-            throw std::runtime_error(failure);
+            throw std::runtime_error(std::string(failure) + " (Alex: " + alex.status() +
+                                     ", Robin: " + robin.status() + ", mismatch: " + mismatch.status() + ")");
         };
 
         wait_for(

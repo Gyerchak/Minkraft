@@ -21,7 +21,7 @@ namespace fs = std::filesystem;
 using Time = std::chrono::steady_clock;
 constexpr double tau = 2 * std::numbers::pi;
 struct Options {
-    bool direct = false, stats = false, menuShot = false, unsaved = false, demo = false;
+    bool listGpus = false, direct = false, stats = false, menuShot = false, unsaved = false, demo = false;
     int frames = 0;
     double lift = 0, yaw = 0, pitch = -.12, seconds = 0;
     std::string capture;

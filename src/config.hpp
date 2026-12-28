@@ -44,6 +44,7 @@ struct Material {
     int light = 0;
 };
 struct Rules {
+    int gpuIndex = -1;
     int mode = Planet, style = Creative, seed = 35067, radius = 6371000, limit = 0, flatHeight = 15;
     int distance = 64, quality = 1, fov = 70, width = 1280, height = 720, uploads = 8, tileSize = 64;
     int dayMinutes = 48, seasonDays = 8, port = 27470, voice = 1;

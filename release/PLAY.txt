@@ -1,0 +1,18 @@
+Minkraft 0.2 | Linux x86-64
+
+Extract this directory somewhere writable. Keep assets and shaders beside the
+game. Use ./Play.sh or ./minkraft to open the menu. Run ./minkraft-server for
+the LAN server. The first launch needs no terrain downloads.
+
+Debian 13 build dependencies at runtime
+  libsdl3-0 libvulkan1 libgdal36 libpng16-16t64 libopus0 libstdc++6
+Use a Vulkan 1.3 driver for your GPU. Other Linux distributions may have
+different library versions. The source archive includes CMake build instructions.
+
+Use Tab and the arrow keys to select a world and settings, then Enter to play.
+Esc opens controls. See README.md and docs/ for the controls and configuration.
+Local worlds go in saves/ inside the extracted folder. Keep those files when
+upgrading. Avoid copying settings.conf over a newer version without comparing.
+
+Earth mode requires your own COP30 mosaic and GEBCO grid. Set their paths in
+settings.conf. These external datasets are not included in the release.

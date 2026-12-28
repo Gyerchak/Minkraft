@@ -65,6 +65,7 @@ void Rules::read(const fs::path &path) {
         }
         entries.erase(it);
     };
+    field("gpuIndex", gpuIndex);
     field("mode", mode);
     field("style", style);
     field("seed", seed);
@@ -146,6 +147,7 @@ void Rules::validate() const {
 #define RANGE(f, l, h)                                                                                       \
     if (!(f >= l && f <= h))                                                                                 \
     throw std::runtime_error("Setting out of range: " #f)
+    RANGE(gpuIndex, -1, 255);
     RANGE(mode, 0, 3);
     RANGE(style, 0, 2);
     RANGE(radius, 10000, 100000000);

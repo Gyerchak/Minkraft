@@ -1,0 +1,77 @@
+name: Build and release
+on:
+  push:
+    branches: [engine]
+    tags: ['v*']
+  pull_request:
+    branches: [engine]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 25
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git build-essential cmake ninja-build pkg-config \
+            libvulkan-dev glslc spirv-tools libsdl3-dev libglm-dev libgdal-dev libpng-dev libopus-dev \
+            mesa-vulkan-drivers vulkan-validationlayers xvfb xauth
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile portable binaries
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMINKRAFT_NATIVE=OFF -DMINKRAFT_VULKAN_TESTS=ON
+          cmake --build build --parallel 3
+          for file in build/shaders/*.spv; do spirv-val --target-env vulkan1.3 "$file"; done
+      - name: Test with software Vulkan and package
+        env:
+          SDL_VIDEO_DRIVER: x11
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+        run: |
+          mkdir -p "$RUNNER_TEMP/xdg"
+          chmod 700 "$RUNNER_TEMP/xdg"
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
+          xvfb-run -a ctest --test-dir build --output-on-failure
+          cmake --install build --prefix "$PWD/stage/Minkraft" --strip
+          cd stage
+          xvfb-run -a ./Minkraft/minkraft --world flat --width 640 --height 360 --distance 4 --frames 3
+          tar -czf Minkraft-linux-x86_64.tar.gz Minkraft
+          sha256sum Minkraft-linux-x86_64.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Linux-x86_64
+          path: |
+            stage/Minkraft-linux-x86_64.tar.gz
+            stage/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: linux
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Linux-x86_64
+      - name: Publish the tested archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Minkraft $GITHUB_REF_NAME" \
+            --notes "Linux x86-64, built on Debian 13. Extract the archive and run ./Play.sh. A Vulkan 1.3 driver and the libraries listed in PLAY.txt are required. Earth datasets are separate. See [the guide](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md) for hardware options and controls." \
+            Minkraft-linux-x86_64.tar.gz SHA256SUMS

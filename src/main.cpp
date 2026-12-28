@@ -43,6 +43,10 @@ Options parse(Rules &r, int argc, char **argv) {
             r.name = arg();
         else if (a == "--no-vsync")
             r.vsync = false;
+        else if (a == "--gpu")
+            r.gpuIndex = std::stoi(arg());
+        else if (a == "--list-gpus")
+            o.listGpus = true;
         else if (a == "--stats")
             o.stats = true;
         else if (a == "--hide-ui")
@@ -68,6 +72,7 @@ Options parse(Rules &r, int argc, char **argv) {
         else if (a == "--help") {
             std::cout << "minkraft [--world planet|earth|flat|endless] [--seed N] [--lat DEG --lon DEG]\n"
                          "[--config FILE] [--style 0|1|2] [--join HOST --port PORT --name NAME]\n"
+                         "[--list-gpus] [--gpu INDEX]\n"
                          "[--distance CHUNKS --quality 0|1|2 --tiles SIZE --pack DIR --no-vsync]\n"
                          "[--frames N --capture PATH.ppm --lift M --yaw DEG --pitch DEG --seconds N --stats "
                          "--hide-ui --demo --menu]\n";
@@ -98,7 +103,8 @@ int run(SDL_Window *w, Rules &r, Options &o) {
         if (currentPack != id) {
             auto pack = loadPack(r.pack, r.tileSize, r.modTextures);
             gpu.reset();
-            gpu = std::make_unique<Gpu>(w, r.vsync, pack, r.tileSize, o.frames > 0);
+            gpu = std::make_unique<Gpu>(w, r.vsync, pack, r.tileSize, o.frames > 0, r.gpuIndex);
+            std::cout << "Renderer " << gpu->description() << "\n";
             currentPack = id;
         }
     };
@@ -294,7 +300,16 @@ int run(SDL_Window *w, Rules &r, Options &o) {
 } // namespace mk
 int main(int argc, char **argv) {
     try {
-        std::filesystem::current_path(MK_ROOT);
+        // Find assets next to a packaged binary or above an in-tree build.
+        namespace fs = std::filesystem;
+        auto dir = fs::canonical("/proc/self/exe").parent_path();
+        while (!dir.empty() && dir != dir.root_path()) {
+            if (fs::is_regular_file(dir / "settings.conf") && fs::is_regular_file(dir / "lang/en.ini")) {
+                fs::current_path(dir);
+                break;
+            }
+            dir = dir.parent_path();
+        }
         mk::Rules r;
         r.read("settings.conf");
         auto o = mk::parse(r, argc, argv);
@@ -304,6 +319,10 @@ int main(int argc, char **argv) {
         struct Quit {
             ~Quit() { SDL_Quit(); }
         } shutdown;
+        if (o.listGpus) {
+            std::cout << mk::Gpu::devices();
+            return 0;
+        }
         auto flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | (r.fullscreen ? SDL_WINDOW_FULLSCREEN : 0);
         std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
             SDL_CreateWindow("Minkraft", r.width, r.height, flags), SDL_DestroyWindow);

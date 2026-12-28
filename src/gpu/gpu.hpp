@@ -4,6 +4,7 @@
 #include <glm/glm.hpp>
 #include <memory>
 #include <span>
+#include <string>
 
 struct SDL_Window;
 
@@ -24,7 +25,10 @@ struct Draw {
 class Gpu {
 public:
   explicit Gpu(SDL_Window *window, bool vsync = true, std::span<const uint32_t> tiles = {},
-               uint32_t tileSize = 16, bool timing = false);
+               uint32_t tileSize = 16, bool timing = false, int deviceIndex = -1);
+  static std::string devices();
+  int deviceIndex() const;
+  std::string description() const;
   ~Gpu();
   void upload(uint64_t id, std::span<const Vertex> triangles);
   void uploadQuads(uint64_t id, std::span<const Vertex> quads);
