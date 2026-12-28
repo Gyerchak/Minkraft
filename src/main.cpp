@@ -98,7 +98,7 @@ int run(SDL_Window *w, Rules &r, Options &o) {
         if (currentPack != id) {
             auto pack = loadPack(r.pack, r.tileSize, r.modTextures);
             gpu.reset();
-            gpu = std::make_unique<Gpu>(w, r.vsync, pack, r.tileSize);
+            gpu = std::make_unique<Gpu>(w, r.vsync, pack, r.tileSize, o.frames > 0);
             currentPack = id;
         }
     };
@@ -120,7 +120,12 @@ int run(SDL_Window *w, Rules &r, Options &o) {
     int frames = 0;
     double fps = 0, ms = 0;
     auto now = Time::now(), begin = now, ready = now;
-    std::vector<double> samples;
+    std::vector<double> samples, gpuSamples;
+    Canvas c(1, 1);
+    if (o.frames) {
+        samples.reserve(std::min(100000, o.frames));
+        gpuSamples.reserve(samples.capacity());
+    }
     while (!quit) {
         auto t = Time::now();
         double elapsed = std::chrono::duration<double>(t - now).count();
@@ -130,7 +135,10 @@ int run(SDL_Window *w, Rules &r, Options &o) {
         fps = 1. / ms;
         int ww, hh;
         SDL_GetWindowSizeInPixels(w, &ww, &hh);
-        Canvas c(std::max(ww, 1), std::max(hh, 1));
+        if (c.w != ww || c.h != hh)
+            c = Canvas(std::max(ww, 1), std::max(hh, 1));
+        else
+            c.vertices.clear();
         SDL_Event e;
         bool clickL = false, clickR = false;
         while (SDL_PollEvent(&e)) {
@@ -160,8 +168,10 @@ int run(SDL_Window *w, Rules &r, Options &o) {
                 if (action == Exit)
                     quit = true;
                 if (action == Start) {
+                    const auto oldPack = currentPack;
                     start();
-                    previewKey.clear();
+                    if (oldPack != currentPack)
+                        previewKey.clear();
                     menu.notice.clear();
                 }
                 if (action == Leave) {
@@ -169,7 +179,6 @@ int run(SDL_Window *w, Rules &r, Options &o) {
                     game.reset();
                     menu.paused = false;
                     menu.page = menu.selected = 0;
-                    previewKey.clear();
                 }
                 if (action == Resume) {
                     menu.paused = false;
@@ -244,18 +253,21 @@ int run(SDL_Window *w, Rules &r, Options &o) {
         const char *shot = photo.empty() ? nullptr : photo.c_str();
         if (!game || !game->spawned) {
             auto id = std::format("{} {} {} {} {}", r.mode, r.seed, r.radius, r.scale, r.relief);
-            if (previewKey != id) {
-                gpu->upload(1, overview(r));
+            if (!game && previewKey != id) {
+                gpu->uploadQuads(1, overview(r));
                 previewKey = id;
             }
             menu.draw(c, bool(game));
             Draw globe{1, {}};
-            gpu->render(menu.globe(c), std::span(&globe, 1), c.vertices, shot);
+            gpu->render(menu.globe(c), std::span(&globe, previewKey.empty() ? 0 : 1), c.vertices, shot);
         } else
             game->render(c, menu, o, fps, shot);
+        if (o.frames && frames >= 3 && gpu->lastGpuMs() > 0)
+            gpuSamples.push_back(gpu->lastGpuMs());
         photo.clear();
-        if (!game && !o.frames)
-            SDL_Delay(12);
+        // Keep the static menu idle until input or a window event arrives.
+        if (!o.frames && (!game || (menu.paused && !game->client && game->stream.complete())))
+            SDL_WaitEventTimeout(nullptr, 100);
         if (o.frames && std::chrono::duration<double>(t - begin).count() > 90)
             throw std::runtime_error("Timed out while streaming");
     }
@@ -269,6 +281,10 @@ int run(SDL_Window *w, Rules &r, Options &o) {
         if (!samples.empty())
             std::cout << std::format(", median {:.2f} ms, p95 {:.2f} ms", samples[samples.size() / 2],
                                      samples[samples.size() * 95 / 100]);
+        if (!gpuSamples.empty()) {
+            std::ranges::sort(gpuSamples);
+            std::cout << std::format(", GPU median {:.3f} ms", gpuSamples[gpuSamples.size() / 2]);
+        }
         std::cout << '\n';
         if (game && game->client)
             std::cout << "LAN: " << game->client->status() << '\n';

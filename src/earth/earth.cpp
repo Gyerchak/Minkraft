@@ -186,7 +186,10 @@ double Earth::height(double latDegrees, double lonDegrees) {
         !std::isfinite(lonDegrees)) {
         throw std::invalid_argument("Invalid latitude or longitude for Earth elevation");
     }
-    double longitude = std::remainder(lonDegrees, 360.0);
+    double longitude = lonDegrees;
+    if (longitude < -180.0 || longitude > 180.0) {
+        longitude = std::remainder(longitude, 360.0);
+    }
     if (longitude == 180.0) {
         longitude = -180.0;
     }

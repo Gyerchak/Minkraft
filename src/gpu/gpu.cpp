@@ -36,13 +36,16 @@ struct Buffer {
     VkDeviceMemory memory{};
     std::byte *ptr{};
 };
+constexpr uint32_t quadsPerBatch = 1u << 14;
 struct Page {
+    VkDeviceSize freeBytes{};
     Buffer buffer;
     std::map<VkDeviceSize, VkDeviceSize> holes;
 };
 struct Mesh {
     Page *page{};
     VkDeviceSize start{}, bytes{};
+    bool quads{};
 };
 struct Frame {
     VkCommandBuffer cmd{};
@@ -50,6 +53,8 @@ struct Frame {
     VkSemaphore ready{};
     VkDescriptorSet set{};
     Buffer lightBuffer{};
+    Mesh overlay{};
+    bool measured{};
     std::vector<Mesh> retired;
 };
 struct Target {
@@ -81,7 +86,10 @@ struct Gpu::Impl {
     unsigned next = 0;
     std::vector<std::unique_ptr<Page>> pages;
     std::unordered_map<uint64_t, Mesh> chunks;
-    Buffer readback{};
+    Buffer readback{}, quadIndices{};
+    VkQueryPool timestamps{};
+    uint64_t timestampMask{};
+    double msPerTick{}, gpuMs{};
 
     void release(Buffer b) {
         if (b.ptr)
@@ -107,6 +115,8 @@ struct Gpu::Impl {
             dropSwap();
             destroyTextures();
             release(readback);
+            release(quadIndices);
+            vkDestroyQueryPool(device, timestamps, nullptr);
             for (auto &p : pages)
                 release(p->buffer);
             for (auto &f : frames) {
@@ -126,7 +136,7 @@ struct Gpu::Impl {
             vkDestroyInstance(instance, nullptr);
     }
 
-    void setup() {
+    void setup(bool timing) {
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.pApplicationName = "Minkraft";
@@ -176,6 +186,9 @@ struct Gpu::Impl {
                     best = score;
                     gpu = candidate;
                     family = i;
+                    uint32_t bits = q[i].timestampValidBits;
+                    timestampMask = bits ? UINT64_MAX >> (64 - bits) : 0;
+                    msPerTick = props.limits.timestampPeriod * 1e-6;
                 }
             }
         }
@@ -201,6 +214,22 @@ struct Gpu::Impl {
         d.ppEnabledExtensionNames = &ext;
         VK(vkCreateDevice(gpu, &d, nullptr, &device));
         vkGetDeviceQueue(device, family, 0, &queue);
+        if (timing && timestampMask) {
+            VkQueryPoolCreateInfo qc{};
+            qc.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            qc.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qc.queryCount = uint32_t(2 * frames.size());
+            VK(vkCreateQueryPool(device, &qc, nullptr, &timestamps));
+        }
+        // Every batch uses this same local index range and a different base vertex.
+        std::vector<uint16_t> indices;
+        indices.reserve(6 * quadsPerBatch);
+        for (uint32_t qid = 0; qid < quadsPerBatch; ++qid)
+            for (unsigned offset : {0u, 1u, 2u, 0u, 2u, 3u})
+                indices.push_back(uint16_t(qid * 4 + offset));
+        auto bytes = indices.size() * sizeof(uint16_t);
+        quadIndices = mapped(bytes, false, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        std::memcpy(quadIndices.ptr, indices.data(), bytes);
         VkCommandPoolCreateInfo pc{};
         pc.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         pc.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -281,29 +310,35 @@ struct Gpu::Impl {
         return b;
     }
     // Suballocate contiguous ranges to keep the number of Vulkan allocations small.
-    Mesh put(std::span<const Vertex> data) {
-        auto bytes = data.size_bytes();
+    Mesh reserveRange(VkDeviceSize bytes) {
         for (size_t i = 0;; i++) {
             if (i == pages.size()) {
-                auto capacity = std::max<size_t>(16u << 20, bytes);
+                auto capacity = std::max<VkDeviceSize>(sizeof(Vertex) * (1u << 20), bytes);
                 auto &page = pages.emplace_back(std::make_unique<Page>());
                 page->buffer = mapped(capacity);
+                page->freeBytes = capacity;
                 page->holes[0] = capacity;
             }
             auto &p = *pages[i];
+            if (p.freeBytes < bytes)
+                continue;
             for (auto it = p.holes.begin(); it != p.holes.end(); ++it) {
                 auto [start, available] = *it;
                 if (available < bytes)
                     continue;
-                p.holes.erase(it);
-                if (available > bytes)
-                    p.holes[start + bytes] = available - bytes;
-                std::memcpy(p.buffer.ptr + start, data.data(), bytes);
+                p.freeBytes -= bytes;
+                auto hole = p.holes.extract(it);
+                if (available > bytes) {
+                    hole.key() += bytes;
+                    hole.mapped() -= bytes;
+                    p.holes.insert(std::move(hole));
+                }
                 return {&p, start, bytes};
             }
         }
     }
     void reclaim(Mesh m) {
+        m.page->freeBytes += m.bytes;
         auto &holes = m.page->holes;
         auto it = holes.lower_bound(m.start);
         if (it != holes.end() && it->first == m.start + m.bytes) {
@@ -318,6 +353,18 @@ struct Gpu::Impl {
             }
         }
         holes.emplace_hint(it, m.start, m.bytes);
+    }
+    void replace(uint64_t id, std::span<const Vertex> data, bool quads) {
+        if (data.size() > INT32_MAX)
+            throw std::length_error("Vertex count exceeds Vulkan base vertex range");
+        Mesh mesh = reserveRange(data.size_bytes());
+        mesh.quads = quads;
+        std::memcpy(mesh.page->buffer.ptr + mesh.start, data.data(), mesh.bytes);
+        auto [it, inserted] = chunks.try_emplace(id, mesh);
+        if (!inserted) {
+            frames[next ^ 1].retired.push_back(it->second);
+            it->second = mesh;
+        }
     }
     VkDescriptorSetLayout sets{};
     VkDescriptorPool descriptors{};
@@ -548,8 +595,9 @@ struct Gpu::Impl {
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
         VkPipelineDepthStencilStateCreateInfo ds{};
         ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-        ds.depthTestEnable = ds.depthWriteEnable = terrain;
-        ds.depthCompareOp = VK_COMPARE_OP_LESS;
+        ds.depthTestEnable = terrain || name == "sky";
+        ds.depthWriteEnable = terrain;
+        ds.depthCompareOp = terrain ? VK_COMPARE_OP_LESS : VK_COMPARE_OP_LESS_OR_EQUAL;
         VkPipelineColorBlendAttachmentState a{};
         a.colorWriteMask = 15;
         a.blendEnable = name == "hud";
@@ -720,9 +768,8 @@ struct Gpu::Impl {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &frames[next].set, 0,
                                 nullptr);
         vkCmdPushConstants(cmd, layout, stages, 0, sizeof(Push), &push);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sky);
-        vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, land);
+        vkCmdBindIndexBuffer(cmd, quadIndices.handle, 0, VK_INDEX_TYPE_UINT16);
         Page *bound = nullptr;
         auto emit = [&](Mesh m) {
             if (bound != m.page) {
@@ -730,7 +777,16 @@ struct Gpu::Impl {
                 VkDeviceSize zero = 0;
                 vkCmdBindVertexBuffers(cmd, 0, 1, &bound->buffer.handle, &zero);
             }
-            vkCmdDraw(cmd, uint32_t(m.bytes / sizeof(Vertex)), 1, uint32_t(m.start / sizeof(Vertex)), 0);
+            const auto count = uint32_t(m.bytes / sizeof(Vertex));
+            const auto first = uint32_t(m.start / sizeof(Vertex));
+            if (!m.quads) {
+                vkCmdDraw(cmd, count, 1, first, 0);
+                return;
+            }
+            for (uint32_t q = 0; q < count / 4; q += quadsPerBatch) {
+                auto batch = std::min(count / 4 - q, quadsPerBatch);
+                vkCmdDrawIndexed(cmd, batch * 6, 1, 0, int32_t(first + 4 * q), 0);
+            }
         };
         for (auto &d : draws) {
             auto it = chunks.find(d.id);
@@ -739,9 +795,12 @@ struct Gpu::Impl {
             vkCmdPushConstants(cmd, layout, stages, offsetof(Push, offset), 12, &d.offset);
             emit(it->second);
         }
+        // The sky at depth one fills only pixels not covered by opaque geometry.
+        vkCmdPushConstants(cmd, layout, stages, offsetof(Push, offset), 16, &push.offset);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sky);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
         if (overlay.page) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hud);
-            vkCmdPushConstants(cmd, layout, stages, offsetof(Push, offset), 16, &push.offset);
             emit(overlay);
         }
         vkCmdEndRendering(cmd);
@@ -767,7 +826,7 @@ struct Gpu::Impl {
         readback = {};
     }
 
-    void render(const Push &push, std::span<const Draw> draws, std::span<const Vertex> ui, const char *path) {
+    void render(const Push &push, std::span<const Draw> draws, std::span<const Vertex> ui, const char *path, uint64_t savedHud) {
         int w{}, h{};
         if (!SDL_GetWindowSizeInPixels(window, &w, &h) || w < 1 || h < 1 ||
             (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED))
@@ -776,6 +835,17 @@ struct Gpu::Impl {
             return;
         auto &f = frames[next];
         VK(vkWaitForFences(device, 1, &f.fence, true, UINT64_MAX));
+        // The frame fence already covers both queries. Never wait for profiling.
+        if (f.measured) {
+            uint64_t ticks[2]{};
+            auto status = vkGetQueryPoolResults(device, timestamps, 2 * next, 2, sizeof(ticks), ticks,
+                                                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+            if (status == VK_SUCCESS)
+                gpuMs = double((ticks[1] - ticks[0]) & timestampMask) * msPerTick;
+            else if (status != VK_NOT_READY)
+                check(status, "vkGetQueryPoolResults");
+            f.measured = false;
+        }
         for (auto m : f.retired)
             reclaim(m);
         f.retired.clear();
@@ -792,9 +862,18 @@ struct Gpu::Impl {
             check(r, "vkAcquireNextImageKHR");
         auto &t = targets[index];
         Mesh overlay{};
-        if (!ui.empty()) {
-            overlay = put(ui);
-            f.retired.push_back(overlay);
+        if (savedHud) {
+            overlay = chunks.at(savedHud);
+        } else if (!ui.empty()) {
+            // Keep a reusable HUD range per fenced frame, growing in vertex units.
+            if (f.overlay.bytes < ui.size_bytes()) {
+                if (f.overlay.page)
+                    reclaim(f.overlay);
+                f.overlay = reserveRange(sizeof(Vertex) * std::bit_ceil(ui.size()));
+            }
+            overlay = f.overlay;
+            overlay.bytes = ui.size_bytes();
+            std::memcpy(overlay.page->buffer.ptr + overlay.start, ui.data(), overlay.bytes);
         }
         auto cmd = f.cmd;
         VK(vkResetCommandBuffer(cmd, 0));
@@ -802,7 +881,13 @@ struct Gpu::Impl {
         begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         VK(vkBeginCommandBuffer(cmd, &begin));
+        if (timestamps) {
+            vkCmdResetQueryPool(cmd, timestamps, 2 * next, 2);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestamps, 2 * next);
+        }
         draw(cmd, t, push, draws, overlay);
+        if (timestamps)
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, 2 * next + 1);
         constexpr auto output = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         if (path) {
             if (!canRead)
@@ -842,6 +927,7 @@ struct Gpu::Impl {
         submit.pSignalSemaphores = &t.done;
         VK(vkResetFences(device, 1, &f.fence));
         VK(vkQueueSubmit(queue, 1, &submit, f.fence));
+        f.measured = timestamps != VK_NULL_HANDLE;
         next ^= 1;
         VkPresentInfoKHR present{};
         present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -862,11 +948,11 @@ struct Gpu::Impl {
     }
 };
 
-Gpu::Gpu(SDL_Window *window, bool vsync, std::span<const uint32_t> tiles, uint32_t tileSize)
+Gpu::Gpu(SDL_Window *window, bool vsync, std::span<const uint32_t> tiles, uint32_t tileSize, bool timing)
     : impl(std::make_unique<Impl>()) {
     impl->window = window;
     impl->vsync = vsync;
-    impl->setup();
+    impl->setup(timing);
     impl->textures(tiles, tileSize);
 }
 Gpu::~Gpu() = default;
@@ -883,12 +969,22 @@ void Gpu::erase(uint64_t id) {
     impl->chunks.erase(it);
 }
 void Gpu::upload(uint64_t id, std::span<const Vertex> data) {
-    erase(id);
-    if (!data.empty())
-        impl->chunks.emplace(id, impl->put(data));
+    if (data.empty())
+        return erase(id);
+    impl->replace(id, data, false);
+}
+void Gpu::uploadQuads(uint64_t id, std::span<const Vertex> data) {
+    if (data.empty())
+        return erase(id);
+    if (data.size() % 4)
+        throw std::invalid_argument("Incomplete terrain quad");
+    impl->replace(id, data, true);
+}
+double Gpu::lastGpuMs() const {
+    return impl->gpuMs;
 }
 void Gpu::render(const Push &push, std::span<const Draw> draws, std::span<const Vertex> hud,
-                 const char *screenshot) {
-    impl->render(push, draws, hud, screenshot);
+                 const char *screenshot, uint64_t savedHud) {
+    impl->render(push, draws, hud, screenshot,savedHud);
 }
 } // namespace mk

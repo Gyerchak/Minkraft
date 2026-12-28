@@ -74,17 +74,21 @@ The server shares player poses, skins, elapsed time, voice and accepted block ed
 
 **Voice** uses Opus and push-to-talk. Nearby mode fades to silence at 32 m. Global mode sends to the whole server. Off disables capture and playback. The microphone opens only while V is held with voice enabled in a connected game. See [network and rule reference](src/net/README.md) for limits and examples. Mods and plugins are declarative and do not load executable scripts.
 
+## Performance
+
+The installed Release build is tuned for this CPU. Use **F3** to see frame rate, tile counts and coordinates. VSync stays on by default. To run uncapped where the window system permits it, choose **Video → VSync → Off** before entering a world or launch `./Play.sh --no-vsync`. The [performance report](docs/PERFORMANCE.md) includes paired benchmarks and commands for measuring other worlds.
+
 ## Build and verify
 
 The Linux build uses CMake, Ninja, a C++23 compiler, Vulkan 1.3 with dynamic rendering, glslc, GLM, SDL3, GDAL with NetCDF, libpng, pkg-config and Opus. The executable loads shaders from its build directory and assets from this source directory.
 
 ```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMINKRAFT_VULKAN_TESTS=ON
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMINKRAFT_NATIVE=ON -DMINKRAFT_VULKAN_TESTS=ON
 cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
 
-Vulkan tests open a short-lived window. Omit the option for a headless test build. Earth sample tests are included when the two local datasets exist. To refresh the optional Earth preview after moving the project, run the following with the actual dataset path.
+For a portable build, set `MINKRAFT_NATIVE=OFF`. Vulkan tests open a short-lived window. Omit the option for a headless test build. Earth sample tests are included when the two local datasets exist. To refresh the optional Earth preview after moving the project, run the following with the actual dataset path.
 
 ```sh
 mkdir -p local

@@ -26,10 +26,10 @@ void main(){
     float d=length(pos);
     vec3 base=tint;
     if(tile<253)base*=texture(tiles,vec3(uv,tile)).rgb;
-    if(tile==0||tile==8||tile==1){
+    if(pc.offset.w!=0.&&(tile==0||tile==8||tile==1)){
         if(pc.offset.w<0.)base*=tile==8?vec3(2.15,.82,.39):vec3(1.33,.89,.76);
-        float snow=max(0.,pc.offset.w)*(tile==1?.3:.92);
-        base=mix(base,texture(tiles,vec3(uv,9)).rgb,snow);
+        else { float snow=pc.offset.w*(tile==1?.3:.92);
+        base=mix(base,texture(tiles,vec3(uv,9)).rgb,snow); }
     }
     if(tile==5){
         float t=pc.params.x*.32;
@@ -51,7 +51,7 @@ void main(){
     vec3 sunlight=vec3(1.,.86,.64)*cosine*.62*light;
     vec3 lit=base*(ambient+sunlight);
     if(tile==253)lit=base;
-    if(d<48.)for(int i=0;i<16;++i){
+    if(points[0].w>0.&&d<48.)for(int i=0;i<16;++i){
         vec4 pt=points[i]; if(pt.w<=0.)break;
         vec3 l=pt.xyz-pos;
         float power=max(0.,1.-length(l)/pt.w);

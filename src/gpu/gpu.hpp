@@ -24,13 +24,15 @@ struct Draw {
 class Gpu {
 public:
   explicit Gpu(SDL_Window *window, bool vsync = true, std::span<const uint32_t> tiles = {},
-               uint32_t tileSize = 16);
+               uint32_t tileSize = 16, bool timing = false);
   ~Gpu();
   void upload(uint64_t id, std::span<const Vertex> triangles);
+  void uploadQuads(uint64_t id, std::span<const Vertex> quads);
+  double lastGpuMs() const;
   void lights(std::span<const glm::vec4> points);
   void erase(uint64_t id);
   void render(const Push &push, std::span<const Draw> draws, std::span<const Vertex> hud,
-              const char *screenshot = nullptr);
+              const char *screenshot = nullptr, uint64_t savedHud = 0);
 
 private:
   struct Impl;

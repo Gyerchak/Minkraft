@@ -1,4 +1,7 @@
 #include "world.hpp"
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -30,6 +33,10 @@ static uint32_t mixbits(uint32_t n) {
 static uint32_t hash(int x, int y, int z, uint32_t s) {
     return mixbits(uint32_t(x) * 73856093u ^ uint32_t(y) * 19349663u ^ uint32_t(z) * 83492791u ^ s);
 }
+// Noise interpolates nonnegative lattice values with weights in [0, 1].
+static double blend(double a, double b, double weight) {
+    return a + (b - a) * weight;
+}
 static double noise(D p, double wavelength, uint32_t seed) {
     D a = p / wavelength, b = glm::floor(a), q = a - b;
     q = q * q * (3. - 2. * q);
@@ -37,10 +44,61 @@ static double noise(D p, double wavelength, uint32_t seed) {
     auto at = [&](int i) { return uint32_t(int64_t(b[i])); };
     uint32_t x = at(0) * 73856093u, y = at(1) * 19349663u, z = at(2) * 83492791u;
     auto row = [&](uint32_t yz) {
-        return std::lerp(double(mixbits(x ^ yz)), double(mixbits((x + 73856093u) ^ yz)), q.x);
+        return blend(double(mixbits(x ^ yz)), double(mixbits((x + 73856093u) ^ yz)), q.x);
     };
-    auto plane = [&](uint32_t t) { return std::lerp(row(y ^ t), row((y + 19349663u) ^ t), q.y); };
-    return std::lerp(plane(z ^ seed), plane((z + 83492791u) ^ seed), q.z) * (2. / 4294967296.) - 1.;
+    auto plane = [&](uint32_t t) { return blend(row(y ^ t), row((y + 19349663u) ^ t), q.y); };
+    return blend(plane(z ^ seed), plane((z + 83492791u) ^ seed), q.z) * (2. / 4294967296.) - 1.;
+}
+// Four independent noise layers share the same point. SIMD across layers
+// keeps the eight-corner interpolation order identical to the scalar path.
+static std::array<double, 4> layers(D p, double scale, uint32_t seed, std::array<double, 4> wave,
+                                    std::array<uint32_t, 4> salt) {
+    std::array<double, 4> values;
+#if defined(__AVX2__)
+    const auto period = _mm256_mul_pd(_mm256_loadu_pd(wave.data()), _mm256_set1_pd(scale));
+    auto axis = [&](double v, int hash, __m256d &weight) {
+        auto a = _mm256_div_pd(_mm256_set1_pd(v), period);
+        auto b = _mm256_floor_pd(a);
+        auto q = _mm256_sub_pd(a, b);
+        weight = _mm256_mul_pd(_mm256_mul_pd(q, q),
+                               _mm256_sub_pd(_mm256_set1_pd(3), _mm256_mul_pd(_mm256_set1_pd(2), q)));
+        // Minimum wavelength is 12 * 0.1 m and world coordinates stay below 1.01e9.
+        return _mm_mullo_epi32(_mm256_cvttpd_epi32(b), _mm_set1_epi32(hash));
+    };
+    __m256d u, v, w;
+    const auto x = axis(p.x, 73856093, u), y = axis(p.y, 19349663, v), z = axis(p.z, 83492791, w);
+    const auto seeds =
+        _mm_add_epi32(_mm_set1_epi32(seed), _mm_loadu_si128(reinterpret_cast<const __m128i *>(salt.data())));
+    auto hash = [](__m128i a) {
+        a = _mm_xor_si128(a, _mm_srli_epi32(a, 16));
+        a = _mm_mullo_epi32(a, _mm_set1_epi32(0x7feb352d));
+        a = _mm_xor_si128(a, _mm_srli_epi32(a, 15));
+        a = _mm_mullo_epi32(a, _mm_set1_epi32(0x846ca68b));
+        a = _mm_xor_si128(a, _mm_srli_epi32(a, 16));
+        // AVX2 has a signed conversion. Bias the unsigned values before conversion.
+        return _mm256_add_pd(_mm256_cvtepi32_pd(_mm_xor_si128(a, _mm_set1_epi32(INT_MIN))),
+                             _mm256_set1_pd(2147483648.));
+    };
+    auto mix = [](__m256d a, __m256d b, __m256d f) {
+        return _mm256_add_pd(a, _mm256_mul_pd(_mm256_sub_pd(b, a), f));
+    };
+    auto row = [&](__m128i yz) {
+        return mix(hash(_mm_xor_si128(x, yz)),
+                   hash(_mm_xor_si128(_mm_add_epi32(x, _mm_set1_epi32(73856093)), yz)), u);
+    };
+    auto plane = [&](__m128i zz) {
+        auto t = _mm_xor_si128(zz, seeds);
+        return mix(row(_mm_xor_si128(y, t)),
+                   row(_mm_xor_si128(_mm_add_epi32(y, _mm_set1_epi32(19349663)), t)), v);
+    };
+    auto h = mix(plane(z), plane(_mm_add_epi32(z, _mm_set1_epi32(83492791))), w);
+    _mm256_storeu_pd(values.data(),
+                     _mm256_sub_pd(_mm256_mul_pd(h, _mm256_set1_pd(2. / 4294967296.)), _mm256_set1_pd(1.)));
+#else
+    for (int i = 0; i < 4; i++)
+        values[i] = noise(p, wave[i] * scale, seed + salt[i]);
+#endif
+    return values;
 }
 Terrain::Terrain(const Rules &c, bool preview)
     : r(c), frame(c.latitude, c.longitude),
@@ -68,36 +126,47 @@ Terrain::Terrain(const Rules &c, bool preview)
         biomes.push_back({name, i == 0 ? Basalt : i <= 4 ? Sand : i == 5 ? Stone : Snow, ~0u, 0});
     }
 }
-Column Terrain::sample(D p, double lat, double hOverride) const {
+Column Terrain::sample(D p, double lat, double hOverride, bool caves) const {
     uint32_t seed = r.seed;
     auto n = [&](double wave, uint32_t k) { return noise(p, wave * r.scale, seed + k); };
     double h = hOverride;
     if (h == 1e9) {
         // Separate continental shelves, folded mountain belts, hills and local roughness.
-        double land = n(1450000, 1) * .65 + n(330000, 2) * .28 + n(62500, 3) * .17 + .085;
-        double ridge = std::max(0., n(11000, 4) + .48 * n(3100, 5) - .28);
-        double folds = 1. - std::abs(n(1700, 10));
-        double hills = n(790, 6) * 88 + n(202, 7) * 26 + n(57, 8) * 6 + n(12, 9) * 1.5;
-        h = (land < 0 ? land * 3200. : land * 570.) + hills +
-            std::min(1., std::max(0., land * 6 + .08)) * ridge * ridge * (330. + 1350. * folds);
+        auto a = layers(p, r.scale, seed, {1450000, 330000, 62500, 11000}, {1, 2, 3, 4});
+        auto b = layers(p, r.scale, seed, {790, 202, 57, 12}, {6, 7, 8, 9});
+        double land = a[0] * .65 + a[1] * .28 + a[2] * .17 + .085;
+        double hills = b[0] * 88 + b[1] * 26 + b[2] * 6 + b[3] * 1.5;
+        h = (land < 0 ? land * 3200. : land * 570.) + hills;
+        if (land * 6 + .08 > 0 && a[3] > -.21) {
+            double ridge = std::max(0., a[3] + .48 * n(3100, 5) - .28);
+            if (ridge > 0) {
+                double folds = 1. - std::abs(n(1700, 10));
+                h += std::min(1., land * 6 + .08) * ridge * ridge * (330. + 1350. * folds);
+            }
+        }
         h *= r.relief;
     }
     h = std::clamp(h, double(Bottom + 1), double(Top));
     int y = int(std::round(h));
-    double warmth =
-        1. - std::abs(lat) / 88. - std::max(0., h) * .00014 + n(82000, 15) * .15 + n(1600, 18) * .06;
-    int t = std::clamp(int(8 * warmth), 0, 7);
-    int w = std::clamp(int(4 + n(3700, 16) * 4.5 + n(300, 17) * 1.7), 0, 7);
-    int biome = y < -650            ? 64
-                : y < -14           ? (t < 4 ? 65 : 66)
-                : y < 0             ? 67
-                : y < 3             ? 68
-                : y > 4200          ? 71
-                : y > 2600          ? 70
-                : y > 2000 && w < 4 ? 69
-                                    : t * 8 + w;
+    auto temperature = [&](double local, double region) {
+        double warmth = 1. - std::abs(lat) / 88. - std::max(0., h) * .00014 + local * .15 + region * .06;
+        return std::clamp(int(8 * warmth), 0, 7);
+    };
+    int biome;
+    if (y < 3) {
+        biome = y < -650  ? 64
+                : y < -14 ? (temperature(n(82000, 15), n(1600, 18)) < 4 ? 65 : 66)
+                : y < 0   ? 67
+                          : 68;
+    } else if (y > 2600) {
+        biome = y > 4200 ? 71 : 70;
+    } else {
+        auto climate = layers(p, r.scale, seed, {82000, 1600, 3700, 300}, {15, 18, 16, 17});
+        int w = std::clamp(int(4 + climate[2] * 4.5 + climate[3] * 1.7), 0, 7);
+        biome = y > 2000 && w < 4 ? 69 : temperature(climate[0], climate[1]) * 8 + w;
+    }
     Column c{y, biome};
-    if (r.caves && y > Bottom + 60) {
+    if (caves && r.caves && y > Bottom + 60) {
         double tunnel = std::abs(n(74, 19));
         if (tunnel < .18) {
             int middle = y - 26 + int(n(85, 20) * 9), size = int(5 - tunnel * 24);
@@ -160,26 +229,25 @@ Edits Terrain::window(const Edits &edits, Tile t) const {
     }
     return local;
 }
-Column Terrain::column(int x, int z) const {
+Column Terrain::column(int x, int z, bool caves) const {
     if (r.mode == Flat)
         return {r.flatHeight, 35};
     if (!r.round())
-        return sample(D(x, 19, z), 39 + noise(D(x, 19, z), 92000, r.seed) * 39);
+        return sample(D(x, 19, z), 39 + noise(D(x, 19, z), 92000, r.seed) * 39, 1e9, caves);
     auto c = canonical({x, 0, z});
     auto dir = frame.direction(c.x, c.z, circumference / (2 * std::numbers::pi));
-    auto ll = Frame::location(dir);
-    double lat = ll.x, lon = ll.y;
+    const double lat = asin(std::clamp(dir.y, -1., 1.)) / rad;
     if (r.mode == Real) {
         double h;
         if (!raster)
             throw std::logic_error("Preview has no Earth data");
         {
             std::lock_guard lock(io);
-            h = raster->height(lat, lon);
+            h = raster->height(lat, atan2(dir.z, dir.x) / rad);
         }
-        return sample(dir * double(r.radius), lat, h);
+        return sample(dir * double(r.radius), lat, h, caves);
     }
-    return sample(dir * double(r.radius), lat);
+    return sample(dir * double(r.radius), lat, 1e9, caves);
 }
 int Terrain::mineral(int x, int y, int z) const {
     if (!r.ores)
@@ -197,47 +265,93 @@ bool Terrain::inside(int x, int z) const {
     int bound = r.limit ? r.limit : 1000000000;
     return x >= -bound && x < bound && z >= -bound && z < bound;
 }
-std::vector<Tree> Terrain::trees(int x, int z, int size) const {
-    std::vector<Tree> out;
-    if (!r.trees || r.mode == Flat)
-        return out;
+static void generateTrees(const Terrain &world, int x, int z, int size, auto column, auto emit) {
+    if (!world.r.trees || world.r.mode == Flat)
+        return;
     for (int i = snap(x - 4, 9); i < x + size + 4; i += 9)
         for (int j = snap(z - 4, 9); j < z + size + 4; j += 9) {
-            auto q = canonical({i + 4, 0, j + 4});
-            uint32_t h = hash(q.x - 4, 1, q.z - 4, uint32_t(r.seed) + 300);
+            auto q = world.canonical({i + 4, 0, j + 4});
+            uint32_t h = hash(q.x - 4, 1, q.z - 4, uint32_t(world.r.seed) + 300);
             int a = i + int(h % 7) + 1, b = j + int((h >> 6) % 7) + 1;
-            if (canonical({i, 0, j}).z > canonical({i, 0, j + 1}).z)
+            if (world.canonical({i, 0, j}).z > world.canonical({i, 0, j + 1}).z)
                 b = 2 * j + 8 - b;
-            if (a < x - 3 || a > x + size + 2 || b < z - 3 || b > z + size + 2 || !inside(a, b))
+            if (a < x - 3 || a > x + size + 2 || b < z - 3 || b > z + size + 2 || !world.inside(a, b))
                 continue;
             auto c = column(a, b);
-            if (c.h < 4 || c.h > Top - 11 || (h >> 16) >= 65536 * r.trees * biomes[c.biome].forest)
+            if (c.h < 4 || c.h > Top - 11 ||
+                (h >> 16) >= 65536 * world.r.trees * world.biomes[c.biome].forest)
                 continue;
-            out.push_back({a, b, c.h + 1, 4 + int((h >> 11) % 4), c.biome < 32});
+            emit(Tree{a, b, c.h + 1, 4 + int((h >> 11) % 4), c.biome < 32});
         }
+}
+std::vector<Tree> Terrain::trees(int x, int z, int size) const {
+    std::vector<Tree> out;
+    generateTrees(
+        *this, x, z, size, [&](int a, int b) { return column(a, b, false); },
+        [&](Tree t) { out.push_back(t); });
     return out;
 }
+RunList::RunList(const RunList &other) {
+    resize(other.size());
+    std::ranges::copy(other, begin());
+}
+
+RunList &RunList::operator=(const RunList &other) {
+    if (this != &other) {
+        resize(other.size());
+        std::ranges::copy(other, begin());
+    }
+    return *this;
+}
+
+void RunList::resize(std::size_t next) {
+    if (next > capacity_) {
+        const auto capacity = std::max(next, std::size_t(capacity_) * 2);
+        auto larger = std::make_unique_for_overwrite<Run[]>(capacity);
+        std::ranges::copy(*this, larger.get());
+        overflow_ = std::move(larger);
+        capacity_ = capacity;
+    }
+    size_ = next;
+}
+
 void Stack::put(int lo, int hi, int b, bool placed) {
     if (hi < lo)
         return;
-    auto i = std::ranges::find_if(runs, [&](Run a) { return a.hi >= lo; });
-    if (i == runs.end()) {
-        if (b)
-            runs.push_back({lo, hi, b, placed});
+    const auto oldSize = runs.size();
+    if (runs.empty() || runs.back().hi < lo) {
+        if (b) {
+            runs.resize(oldSize + 1);
+            runs[oldSize] = {lo, hi, b, placed};
+        }
         return;
     }
-    std::vector<Run> out;
-    out.reserve(runs.size() + 2);
-    for (auto a : runs) {
-        if (a.lo < lo)
-            out.push_back({a.lo, std::min(lo - 1, a.hi), a.b, a.placed});
+    const auto first = std::ranges::find_if(runs, [lo](const Run &a) { return a.hi >= lo; });
+    const auto last = std::find_if(first, runs.end(), [hi](const Run &a) { return a.lo > hi; });
+    const auto suffix = static_cast<std::size_t>(last - runs.begin());
+    const bool preserveRight = last != first && (last - 1)->hi > hi;
+    Run right{};
+    if (preserveRight) {
+        right = *(last - 1);
+        right.lo = hi + 1;
     }
+    const bool preserveLeft = first->lo < lo;
+    auto insertion = static_cast<std::size_t>(first - runs.begin()) + preserveLeft;
+    const auto destination = insertion + (b != Air) + preserveRight;
+    const auto newSize = destination + oldSize - suffix;
+    if (destination > suffix) {
+        runs.resize(newSize);
+        std::move_backward(runs.begin() + suffix, runs.begin() + oldSize, runs.end());
+    } else if (destination < suffix) {
+        std::move(runs.begin() + suffix, runs.end(), runs.begin() + destination);
+        runs.resize(newSize);
+    }
+    if (preserveLeft)
+        runs[insertion - 1].hi = lo - 1;
     if (b)
-        out.push_back({lo, hi, b, placed});
-    for (auto a : runs)
-        if (a.hi > hi)
-            out.push_back({std::max(hi + 1, a.lo), a.hi, a.b, a.placed});
-    runs = std::move(out);
+        runs[insertion++] = {lo, hi, b, placed};
+    if (preserveRight)
+        runs[insertion] = right;
 }
 int Stack::at(int y) const {
     for (auto i = runs.rbegin(); i != runs.rend(); ++i)
@@ -251,29 +365,109 @@ int Stack::floor() const {
             return i->hi;
     return Bottom;
 }
-Patch::Patch(const Terrain &world, Tile key, const Edits &edits) : t(key) {
+static void generateColumns(const Terrain &world, Tile tile, auto emit) {
+    // Inside one spherical chart, directions share the same trigonometry
+    // along rows and columns. Use the normal canonical mapping at polar cuts.
+    if (world.r.round() && tile.z - tile.step >= -world.circumference / 4 &&
+        tile.z + N * tile.step < world.circumference / 4) {
+        std::array<D, N + 2> horizontal;
+        const double radius = world.circumference / (2 * std::numbers::pi);
+        for (int x = -1; x <= N; ++x) {
+            double a = wrap(tile.x + x * tile.step, world.circumference) / radius;
+            horizontal[x + 1] = world.frame.center * cos(a) + world.frame.east * sin(a);
+        }
+
+        auto directions = [&](auto write) {
+            for (int z = -1; z <= N; ++z) {
+                double b = (tile.z + z * tile.step) / radius;
+                const double factor = cos(b);
+                const D offset = world.frame.south * sin(b);
+                for (int x = -1; x <= N; ++x) {
+                    if (world.inside(tile.x + x * tile.step, tile.z + z * tile.step))
+                        write(x, z, horizontal[x + 1] * factor + offset);
+                }
+            }
+        };
+        if (world.r.mode == Real) {
+            struct Location {
+                D direction;
+                double lat, lon, height;
+                int x, z;
+            };
+            std::array<Location, (N + 2) * (N + 2)> locations;
+            std::size_t count = 0;
+            directions([&](int x, int z, D dir) {
+                auto ll = Frame::location(dir);
+                locations[count++] = {dir, ll.x, ll.y, 0., x, z};
+            });
+            if (!count)
+                return;
+            if (!world.raster)
+                throw std::logic_error("Preview has no Earth data");
+            {
+                // GDAL and its cache are shared. Classify terrain after giving
+                // other workers access to the raster.
+                std::lock_guard lock(world.io);
+                for (std::size_t i = 0; i < count; ++i) {
+                    auto &p = locations[i];
+                    p.height = world.raster->height(p.lat, p.lon);
+                }
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto &p = locations[i];
+                emit(p.x, p.z,
+                     world.sample(p.direction * double(world.r.radius), p.lat, p.height, tile.step == 1));
+            }
+        } else {
+            directions([&](int x, int z, D dir) {
+                const double lat = asin(std::clamp(dir.y, -1., 1.)) / rad;
+                emit(x, z, world.sample(dir * double(world.r.radius), lat, 1e9, tile.step == 1));
+            });
+        }
+        return;
+    }
+
     for (int z = -1; z <= N; ++z)
         for (int x = -1; x <= N; ++x) {
-            int a = t.x + x * t.step, b = t.z + z * t.step;
-            if (!world.inside(a, b))
-                continue;
-            auto c = world.column(a, b);
-            auto &v = at(x, z);
-            v.biome = c.biome;
-            v.base = c.h;
-            auto top = world.biomes[c.biome].cover;
-            v.runs.reserve(7);
-            v.put(Bottom, Bottom, Bedrock);
-            v.put(Bottom + 1, c.h - 4, Stone);
-            v.put(std::max(Bottom + 1, c.h - 3), c.h - 1, top == Sand ? Sand : top == Stone ? Stone : Dirt);
-            v.put(c.h, c.h, top);
-            v.put(c.h + 1, -1, Water);
-            if (t.step == 1)
-                v.put(c.caveLo, c.caveHi, Air);
+            int a = tile.x + x * tile.step, b = tile.z + z * tile.step;
+            if (world.inside(a, b))
+                emit(x, z, world.column(a, b, tile.step == 1));
         }
+}
+
+Patch::Patch(const Terrain &world, Tile key, const Edits &edits) : t(key) {
+    generateColumns(world, t, [&](int x, int z, Column c) {
+        auto &v = at(x, z);
+        v.biome = c.biome;
+        v.base = c.h;
+        const auto top = world.biomes[c.biome].cover;
+        auto *next = v.runs.begin();
+        *next++ = {Bottom, Bottom, Bedrock};
+        if (c.h >= Bottom + 5)
+            *next++ = {Bottom + 1, c.h - 4, Stone};
+        if (c.h >= Bottom + 2)
+            *next++ = {std::max(Bottom + 1, c.h - 3), c.h - 1,
+                       top == Sand    ? Sand
+                       : top == Stone ? Stone
+                                      : Dirt};
+        if (top != Air)
+            *next++ = {c.h, c.h, top};
+        if (c.h < -1)
+            *next++ = {c.h + 1, -1, Water};
+        v.runs.resize(static_cast<std::size_t>(next - v.runs.begin()));
+        if (t.step == 1 && c.caveLo <= c.caveHi)
+            v.put(c.caveLo, c.caveHi, Air);
+    });
     if (t.step != 1)
         return;
-    for (auto tr : world.trees(t.x, t.z, N)) {
+    const auto column = [&](int x, int z) {
+        if (t.contains(x, z, 1)) {
+            const auto &v = at(x - t.x, z - t.z);
+            return Column{v.base, v.biome};
+        }
+        return world.column(x, z);
+    };
+    generateTrees(world, t.x, t.z, N, column, [&](Tree tr) {
         for (int dz = -2; dz <= 2; ++dz)
             for (int dx = -2; dx <= 2; ++dx) {
                 int x = tr.x + dx - t.x, z = tr.z + dz - t.z;
@@ -288,7 +482,7 @@ Patch::Patch(const Terrain &world, Tile key, const Edits &edits) : t(key) {
                 int start = std::max({v.floor() + 1, top - (tr.type ? 3 : 2), dist ? Bottom : top});
                 v.put(start, top + (tr.type ? 2 : 1) - (dist > 1 ? dist - 1 : 0) * (tr.type ? 2 : 1), Leaves);
             }
-    }
+    });
     for (auto [p, b] : edits)
         if (t.contains(p.x, p.z, 1))
             at(p.x - t.x, p.z - t.z).put(p.y, p.y, b, true);

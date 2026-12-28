@@ -188,6 +188,17 @@ void terrainGeneration() {
 }
 
 void stacksAndCaves() {
+    Stack fragmented;
+    for (int y = Bottom; y <= Top; y += 2)
+        fragmented.put(y, y, Stone);
+    Stack copy = fragmented;
+    copy.put(Bottom, Top, Air);
+    require(copy.runs.empty() && fragmented.runs.size() == size_t((Top - Bottom) / 2 + 1),
+            "large run list copies independently");
+    copy = fragmented;
+    copy.put(Top, Top, Gold, true);
+    require(copy.at(Top) == Gold && fragmented.at(Top) == Stone && copy.at(Bottom) == Stone,
+            "overflow and signed limits");
     Stack stack;
     std::array<int, 101> cells{};
     std::minstd_rand random(190);

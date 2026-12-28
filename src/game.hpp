@@ -41,6 +41,18 @@ struct Game {
     std::optional<Hit> hit;
     bool spawned = false, dirty = false, restored = false;
     std::vector<Actor> others;
+    std::vector<Draw> frameDraws;
+    Mesh actors;
+    struct HudState {
+        int width, height, biome, y, slot, hp, count, hour, minute, season;
+        bool flying;
+        std::string language;
+        bool operator==(const HudState &) const = default;
+    };
+    std::optional<HudState> hud;
+    std::vector<glm::vec4> lights;
+    D lightEye{};
+    uint64_t previousLights = UINT64_MAX;
     D start{};
     Game(Rules &rules, Gpu &g, const Options &o)
         : r(rules), gpu(g), file("saves/" + r.key()),
@@ -156,8 +168,11 @@ struct Game {
             life.step(
                 dt, p.pos,
                 [this](int x, int z) {
-                    int h = stream.floor(x, z);
-                    auto top = stream.block({x, h + 1, z});
+                    auto column = stream.stack(x, z);
+                    if (!column)
+                        return -2000;
+                    int h = column->floor();
+                    auto top = column->at(h + 1);
                     return top == Log || top == Leaves ? -2000 : h;
                 },
                 r.peaceful || r.style == Explorer);
@@ -222,27 +237,32 @@ struct Game {
             push.extra = glm::vec4(V(D(p.x + .5, p.y + .5, p.z + .5) - eye),
                                    mine > 0 ? std::min(7.f, float(int(mine * 8))) : -1.f);
         }
-        auto draws = stream.visible(eye, push.vp);
-        std::vector<glm::vec4> lights;
-        int ex = int(eye.x), ez = int(eye.z);
-        bool wraps = stream.world.canonical({ex - 40, 0, ez - 40}) != Cell{ex - 40, 0, ez - 40} ||
-                     stream.world.canonical({ex + 40, 0, ez + 40}) != Cell{ex + 40, 0, ez + 40};
-        for (auto it = wraps ? stream.edits.begin() : stream.edits.lower_bound({ex - 40, INT_MIN, INT_MIN});
-             it != stream.edits.end() && (wraps || it->first.x < ex + 40); it++) {
-            Cell a = it->first;
-            int b = it->second;
-            float intensity = r.mat[b].light;
-            if (!intensity)
-                continue;
-            if (wraps)
-                a = stream.world.nearby(a, ex, ez);
-            V rel = D(a.x + .5, a.y + .84, a.z + .5) - eye;
-            if (glm::dot(rel, rel) < 1600)
-                lights.emplace_back(rel, intensity);
+        auto tiles = stream.visible(eye, push.vp);
+        auto &draws = frameDraws;
+        draws.reserve(tiles.size() + 1);
+        draws.assign(tiles.begin(), tiles.end());
+        if (previousLights != stream.lightVersion || eye != lightEye) {
+            previousLights = stream.lightVersion;
+            lightEye = eye;
+            lights.clear();
+            const auto &sources = stream.lightSources;
+            if (!sources.empty()) {
+                int ex = int(eye.x), ez = int(eye.z);
+                bool wraps = stream.world.canonical({ex - 40, 0, ez - 40}) != Cell{ex - 40, 0, ez - 40} ||
+                             stream.world.canonical({ex + 40, 0, ez + 40}) != Cell{ex + 40, 0, ez + 40};
+                auto start = wraps ? sources.begin() : sources.lower_bound({ex - 40, INT_MIN, INT_MIN});
+                for (auto it = start; it != sources.end() && (wraps || it->first.x < ex + 40); ++it) {
+                    Cell a = wraps ? stream.world.nearby(it->first, ex, ez) : it->first;
+                    V rel = D(a.x + .5, a.y + .84, a.z + .5) - eye;
+                    if (glm::dot(rel, rel) < 1600)
+                        lights.emplace_back(rel, r.mat[it->second].light);
+                }
+                std::ranges::partial_sort(lights, lights.begin() + std::min<size_t>(16, lights.size()), {},
+                                          [](glm::vec4 v) { return glm::dot(V(v), V(v)); });
+            }
+            gpu.lights(lights);
         }
-        std::ranges::sort(lights, {}, [](glm::vec4 v) { return glm::dot(V(v), V(v)); });
-        gpu.lights(lights);
-        auto actors = life.mesh(eye, others);
+        life.drawVisible(actors, eye, others, push.vp);
         if (!actors.empty()) {
             gpu.upload(2, actors);
             draws.push_back({2, {}});
@@ -253,6 +273,28 @@ struct Game {
             c.rect(0, 0, 1280, 720, rgb(0x05101b, 210));
             menu.draw(c);
         } else if (r.showHud) {
+            // The common HUD only changes at a clock tick, a resize or a change
+            // of player state. Keep its GPU range alive between such events.
+            bool reuse = !client && !o.stats && stream.complete();
+            if (reuse) {
+                HudState current{int(c.w),
+                                 int(c.h),
+                                 stack ? stack->biome : -1,
+                                 int(floor(p.pos.y)),
+                                 slot,
+                                 hp,
+                                 stock[r.palette[slot]],
+                                 clock.hour,
+                                 clock.minute,
+                                 clock.season,
+                                 p.flying,
+                                 r.language};
+                if (hud == current) {
+                    gpu.render(push, draws, {}, shot, 3);
+                    return;
+                }
+                hud = std::move(current);
+            }
             std::string biome = stack ? stream.world.biomes[stack->biome].name : "...";
             if (r.language != "en") {
                 auto split = biome.find(' ');
@@ -262,6 +304,11 @@ struct Game {
                     biome = menu.tr(biome);
             }
             statusbar(c, menu, clock, biome, int(floor(p.pos.y)), slot, hp, stock[r.palette[slot]], p.flying);
+            if (reuse) {
+                gpu.upload(3, c.vertices);
+                gpu.render(push, draws, {}, shot, 3);
+                return;
+            }
             if (!stream.complete())
                 c.text(30, 99,
                        std::format("{} / {}", stream.wanted.size() - stream.pending.size(),

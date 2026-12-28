@@ -2,6 +2,8 @@
 #include "life.hpp"
 #include <cassert>
 #include <cmath>
+#include <cstring>
+#include <glm/ext/matrix_clip_space.hpp>
 #include <iostream>
 
 int main() {
@@ -37,6 +39,52 @@ int main() {
       ++eyes;
   }
   assert(eyes == 4 && top > 1.75 && bottom < 1.46);
+  auto vp = glm::perspectiveRH_ZO(glm::radians(70.f), 1.6f, .06f, 1000.f);
+  vp[1][1] *= -1;
+  std::vector<Vertex> visible;
+  peer.feet = {0, 0, 20};
+  sim.drawVisible(visible, origin, {&peer, 1}, vp);
+  assert(visible.empty());
+  peer.feet = {100, 0, -10};
+  sim.drawVisible(visible, origin, {&peer, 1}, vp);
+  assert(visible.empty());
+  auto compare = [&](const std::vector<Vertex> &full) {
+    assert(!visible.empty() && visible.size() < full.size());
+    size_t cursor = 0;
+    for (size_t i = 0; i < full.size(); i += 3) {
+      if (cursor < visible.size() && std::memcmp(&full[i], &visible[cursor], 3 * sizeof(Vertex)) == 0) {
+        cursor += 3;
+      } else {
+        // Every skipped triangle on this in-view actor must be back-facing
+        // both on a plane and at the smallest supported planetary radius.
+        for (double radius : {0., 10000.}) {
+          auto bend = [&](Vertex v) {
+            V p = point(v);
+            double d2 = p.x * p.x + p.z * p.z;
+            if (radius)
+              p.y -= d2 / (radius + std::sqrt(radius * radius - d2));
+            return p;
+          };
+          V a = bend(full[i]), b = bend(full[i + 1]), c = bend(full[i + 2]);
+          assert(glm::dot(a, glm::cross(b - a, c - a)) >= 0.);
+        }
+      }
+    }
+    assert(cursor == visible.size());
+  };
+  for (double distance : {3., 12., 60., 178.}) {
+    peer.feet = {.11, 0., -distance};
+    for (int angle = 0; angle < 30; angle++) {
+      peer.yaw = .21 * angle;
+      sim.step(.05, origin, ocean, false);
+      auto full = sim.mesh(origin, {&peer, 1});
+      sim.drawVisible(visible, origin, {&peer, 1}, vp);
+      compare(full);
+    }
+  }
+  auto capacity = visible.capacity();
+  sim.drawVisible(visible, origin, {}, vp);
+  assert(visible.empty() && visible.capacity() == capacity);
   for (int i = 0; i < 45; i++)
     sim.step(.05, origin, flat, true);
   auto animals = sim.mesh(origin, {});
@@ -47,6 +95,9 @@ int main() {
     assert(face < 6 && (animals[i].info & 255) == 255);
     assert(glm::cross(b - a, c - a)[face / 2] * (face % 2 ? -1 : 1) > 0);
   }
+  V behind{0, 2, 42};
+  sim.drawVisible(visible, behind, {}, vp);
+  compare(sim.mesh(behind, {}));
   V aim = glm::normalize(point(animals[0]) + point(animals[1]) + point(animals[2]));
   assert(!sim.hit(origin, aim, 1));
   for (int i = 0; i < 3; i++)

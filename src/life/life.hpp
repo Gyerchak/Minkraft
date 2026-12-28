@@ -18,6 +18,8 @@ public:
   ~Life();
   void step(double dt, glm::dvec3 player, std::function<int(int, int)> surface, bool peaceful);
   std::vector<Vertex> mesh(glm::dvec3 eye, std::span<const Actor> peers) const;
+  void drawVisible(std::vector<Vertex> &out, glm::dvec3 eye, std::span<const Actor> peers,
+                   const glm::mat4 &vp) const;
   int damage();
   bool hit(glm::dvec3 eye, glm::dvec3 unitDir, double reach);
 

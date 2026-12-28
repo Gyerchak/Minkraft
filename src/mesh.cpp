@@ -12,8 +12,6 @@ void quad(Mesh &dst, V p, V a, V b, uint32_t color, uint32_t info) {
     put(p);
     put(p + a);
     put(p + a + b);
-    put(p);
-    put(p + a + b);
     put(p + b);
 }
 uint32_t multiply(uint32_t c, int s) {
@@ -40,16 +38,76 @@ Mesh triangulate(const Terrain &world, Patch &p) {
     Mesh out;
     auto t = p.t;
     int s = t.step;
-    out.reserve(4500);
+    out.reserve(world.r.mode == Flat ? 32 : (s == 1 ? 8192 : 4096));
     auto &mat = world.r.mat;
     const int dx[] = {1, -1, 0, 0}, dz[] = {0, 0, 1, -1};
+    // Bound the deviation when a strip becomes a longer chord of the planet.
+    const int spanLimit = world.r.round() ? int(std::sqrt(world.r.radius * .004)) : N * s;
+    // Sealed columns hide every face through the first solid band, including
+    // the vast majority of the ground below grass, ocean floors and caves.
+    std::array<int, (N + 2) * (N + 2)> sealed;
+    for (size_t i = 0; i < sealed.size(); ++i) {
+        int hi = Bottom - 1;
+        for (auto run : p.stacks[i].runs) {
+            if (run.lo != hi + 1 || run.b == Water || run.b == Torch)
+                break;
+            hi = run.hi;
+        }
+        sealed[i] = hi;
+    }
+    // A row can extend a previous rectangle only if its whole horizontal
+    // footprint, material, shading and height agree. Store indices so vector
+    // growth never invalidates a candidate.
+    std::array<size_t, N> topEnds{};
+    std::array<size_t, 4 * N * 8> wallEnds{};
+    auto wall = [&](int k, V o, float height, uint32_t color, uint32_t tile) {
+        const int face[] = {0, 1, 4, 5};
+        const uint32_t info = tile | (face[k] << 8);
+        const bool alongZ = k < 2;
+        const int plane = alongZ ? int(o.x) : int(o.z);
+        const int coord = alongZ ? int(o.z) : int(o.x);
+        auto &next = wallEnds[(k * N + plane / s) * 8 + (int(o.y) & 7)];
+        if (next) {
+            auto *q = out.data() + next - 4;
+            if (q[0].y == o.y && q[2].y == o.y + height && q[0].info == info && q[0].color == color &&
+                (alongZ ? q[2].z : q[2].x) == coord && coord + s - (alongZ ? q[0].z : q[0].x) <= spanLimit) {
+                if (alongZ)
+                    q[k == 0 ? 3 : 1].z = q[2].z = coord + s;
+                else
+                    q[k == 2 ? 1 : 3].x = q[2].x = coord + s;
+                return;
+            }
+        }
+        V u = vx * float(s), v = vz * float(s), h = vy * height;
+        if (k == 0)
+            quad(out, o + u, h, v, color, info);
+        else if (k == 1)
+            quad(out, o, v, h, color, info);
+        else if (k == 2)
+            quad(out, o + v, u, h, color, info);
+        else
+            quad(out, o, h, u, color, info);
+        next = out.size();
+    };
     for (int z = 0; z < N; z++) {
         Surface prev;
         int begin = 0;
         auto finish = [&](int x) {
-            if (prev.y != -9999)
-                quad(out, {float(begin * s), float(prev.y), float(z * s)}, vz * float(s),
-                     vx * float((x - begin) * s), prev.color, prev.tex | 512);
+            if (prev.y == -9999)
+                return;
+            auto &next = topEnds[begin];
+            uint32_t info = prev.tex | 512;
+            if (next) {
+                auto *q = out.data() + next - 4;
+                if (q[0].y == prev.y && q[0].info == info && q[0].color == prev.color && q[2].x == x * s &&
+                    q[2].z == z * s && (z + 1) * s - q[0].z <= spanLimit) {
+                    q[1].z = q[2].z = (z + 1) * s;
+                    return;
+                }
+            }
+            quad(out, {float(begin * s), float(prev.y), float(z * s)}, vz * float(s),
+                 vx * float((x - begin) * s), prev.color, info);
+            next = out.size();
         };
         for (int x = 0; x <= N; x++) {
             if (x == N) {
@@ -59,7 +117,12 @@ Mesh triangulate(const Terrain &world, Patch &p) {
             auto &col = p.at(x, z);
             V pos(x * s, 0, z * s);
             Surface cur;
+            auto center = sealed.data() + (z + 1) * (N + 2) + x + 1;
+            const int occlusion[] = {center[1], center[-1], center[N + 2], center[-N - 2]};
+            int buried = std::min({*center - 1, occlusion[0], occlusion[1], occlusion[2], occlusion[3]});
             for (auto a : col.runs) {
+                if (a.hi <= buried)
+                    continue;
                 auto ore = [&](int b, int y) {
                     return !a.placed && b == Stone && s == 1 && y < col.base - 2
                                ? world.mineral(t.x + x, y, t.z + z)
@@ -107,6 +170,8 @@ Mesh triangulate(const Terrain &world, Patch &p) {
                              768);
                 }
                 for (int k = 0; k < 4; k++) {
+                    if (a.hi <= occlusion[k])
+                        continue;
                     auto &adj = p.at(x + dx[k], z + dz[k]);
                     auto emitSide = [&](int lo, int hi, int b) {
                         auto c = color(b);
@@ -118,16 +183,7 @@ Mesh triangulate(const Terrain &world, Patch &p) {
                         }
                         if (hi < col.base - 3 && s == 1)
                             c = multiply(c, 115);
-                        V origin = pos + vy * float(lo), h = vy * float(hi + 1 - lo), u = vx * float(s),
-                          v = vz * float(s);
-                        if (k == 0)
-                            quad(out, origin + u, h, v, c, tile);
-                        if (k == 1)
-                            quad(out, origin, v, h, c, tile | 256);
-                        if (k == 2)
-                            quad(out, origin + v, u, h, c, tile | 1024);
-                        if (k == 3)
-                            quad(out, origin, h, u, c, tile | 1280);
+                        wall(k, pos + vy * float(lo), hi + 1 - lo, c, tile);
                     };
                     auto side = [&](int lo, int hi) {
                         if (lo > hi)
@@ -148,7 +204,7 @@ Mesh triangulate(const Terrain &world, Patch &p) {
                         }
                         emitSide(lo, hi, b);
                     };
-                    int y = a.lo;
+                    int y = std::max(int(a.lo), occlusion[k] + 1);
                     for (auto n : adj.runs) {
                         if (n.hi < y || n.b == Torch || (n.b == Water && a.b != Water))
                             continue;
@@ -171,18 +227,8 @@ Mesh triangulate(const Terrain &world, Patch &p) {
             if (cur.y != -9999) {
                 auto skirt = [&](int k) {
                     float depth = std::max(16, 12 * s);
-                    V o = pos + vy * float(cur.y - depth), h = vy * depth, u = vx * float(s),
-                      v = vz * float(s);
-                    uint32_t c = cur.tex == 5 ? ~0u : rgb(0xbba898);
-                    int tile = cur.tex == 5 ? 5 : 3;
-                    if (k == 0)
-                        quad(out, o + u, h, v, c, tile);
-                    if (k == 1)
-                        quad(out, o, v, h, c, tile | 256);
-                    if (k == 2)
-                        quad(out, o + v, u, h, c, tile | 1024);
-                    if (k == 3)
-                        quad(out, o, h, u, c, tile | 1280);
+                    wall(k, pos + vy * float(cur.y - depth), depth, cur.tex == 5 ? ~0u : rgb(0xbba898),
+                         cur.tex == 5 ? 5 : 3);
                 };
                 if (s > 1) {
                     if (x == N - 1)
@@ -224,10 +270,12 @@ Mesh overview(const Rules &r) {
     Mesh mesh;
     if (!r.round()) {
         // Isometric relief sample for the two planar maps.
+        const int h0 = gen.column(0, 0).h;
+        mesh.reserve(30 * 30 * 48);
         for (int z = -15; z < 15; ++z)
             for (int x = -15; x < 15; ++x) {
                 int h = gen.column(x * 8, z * 8).h;
-                float y = std::clamp(float(h - gen.column(0, 0).h) / 100, -.4f, .55f);
+                float y = std::clamp(float(h - h0) / 100, -.4f, .55f);
                 float scale = .044f;
                 uint32_t color = h < 0 ? rgb(0x399ad1) : rgb((x + z) % 2 ? 0x87ce87 : 0x79be75);
                 V a{x * scale, -.25f, z * scale};
@@ -238,8 +286,14 @@ Mesh overview(const Rules &r) {
         return mesh;
     }
     constexpr int rows = 180, cols = 360;
+    mesh.reserve(rows * cols * 4);
+    // Transform each corner once. The adjacent row reuses its bottom edge.
+    std::array<V, cols + 1> edge{};
     auto at = [](int x, int y) { return V(Frame(90. - 180. * y / rows, 360. * x / cols - 180.).center); };
-    for (int y = 0; y < rows; y++)
+    for (int x = 0; x <= cols; ++x)
+        edge[x] = at(x, 0);
+    for (int y = 0; y < rows; y++) {
+        V first = at(0, y + 1);
         for (int x = 0; x < cols; x++) {
             double lat = 90. - 180. * (y + .5) / rows;
             D n = Frame(lat, 360. * (x + .5) / cols - 180.).center;
@@ -247,7 +301,7 @@ Mesh overview(const Rules &r) {
                         ? (heights.empty()
                                ? -1
                                : heights[int((y + .5) * 360 / rows) * 720 + int((x + .5) * 720 / cols)])
-                        : gen.sample(n * double(r.radius), lat).h;
+                        : gen.sample(n * double(r.radius), lat, 1e9, false).h;
             unsigned col = h < -1000  ? 0x174471
                            : h < -200 ? 0x1b639a
                            : h < 0    ? 0x168cab
@@ -262,19 +316,29 @@ Mesh overview(const Rules &r) {
                 col = 0xe2f3f5;
 
             auto add = [&](V v) { mesh.push_back({v.x, v.y, v.z, rgb(col), 254}); };
-            V a = at(x, y), b = at(x + 1, y), c = at(x + 1, y + 1), d = at(x, y + 1);
+            V a = edge[x], b = edge[x + 1], c = at(x + 1, y + 1);
             add(a);
+            add(first);
             add(c);
             add(b);
-            add(a);
-            add(d);
-            add(c);
+            edge[x] = first;
+            first = c;
         }
+        edge[cols] = first;
+    }
     return mesh;
 }
+namespace {
+size_t nearSlot(int x, int z) {
+    return ((unsigned(x) / N) & 15u) | (((unsigned(z) / N) & 15u) << 4);
+}
+} // namespace
 Stream::Stream(const Rules &r, Gpu &g, Edits e) : world(r), edits(std::move(e)), gpu(g) {
-    for (int i = 0; i < (r.mode == Real ? 2 : std::clamp(int(std::thread::hardware_concurrency() / 3), 1, 5));
-         i++)
+    for (auto [cell, id] : edits)
+        if (r.mat[id].light)
+            lightSources.emplace(cell, id);
+    int count = std::clamp(int(std::thread::hardware_concurrency() / 2) - 1, 1, 6);
+    for (int i = 0; i < count; i++)
         workers.emplace_back([this] { worker(); });
 }
 Stream::~Stream() {
@@ -297,12 +361,24 @@ void Stream::worker() {
             auto job = std::move(jobs.front());
             jobs.pop_front();
             lock.unlock();
-            auto patch = std::make_shared<Patch>(world, job.t, job.local);
+            bool remesh = bool(job.snapshot);
+            auto patch =
+                job.snapshot ? std::move(job.snapshot) : std::make_shared<Patch>(world, job.t, job.local);
             auto mesh = triangulate(world, *patch);
             if (job.t.step > 1)
                 patch.reset();
+            // Compute draw bounds here while the mesh is still hot in the producer's cache.
+            int lo = Top + 1, hi = Bottom;
+            for (size_t i = 0; i < mesh.size(); i += 4) {
+                lo = std::min(lo, int(mesh[i].y));
+                hi = std::max(hi, int(mesh[i + 2].y) + 1);
+            }
             lock.lock();
-            results.push_back({job.t, std::move(patch), std::move(mesh), job.generation});
+            Result r{job.t, std::move(patch), std::move(mesh), job.generation, lo, hi};
+            if (remesh)
+                results.push_front(std::move(r));
+            else
+                results.push_back(std::move(r));
         }
     } catch (...) {
         std::lock_guard lock(guard);
@@ -310,10 +386,14 @@ void Stream::worker() {
     }
 }
 void Stream::request(Tile t, bool priority) {
-    Job job{t, ++counter, {}};
+    Job job{t, ++counter, {}, {}};
     pending[t] = job.generation;
-    if (t.step == 1)
-        job.local = world.window(edits, t);
+    if (t.step == 1) {
+        if (auto it = loaded.find(t); it != loaded.end())
+            job.snapshot = it->second.patch;
+        else
+            job.local = world.window(edits, t);
+    }
     {
         std::lock_guard lock(guard);
         if (priority) {
@@ -326,7 +406,12 @@ void Stream::request(Tile t, bool priority) {
 }
 void Stream::update(D pos, const Rules &r) {
     int x = snap(int(std::floor(pos.x)), 16), z = snap(int(std::floor(pos.z)), 16);
-    if (x != lastX || z != lastZ || view != r.distance || quality != r.quality) {
+    const bool moved = x != lastX || z != lastZ || view != r.distance || quality != r.quality;
+    // Do not touch the worker mutex or walk the resident tree on a quiet frame.
+    if (!moved && pending.empty() && dirty.empty())
+        return;
+    if (moved) {
+        changed = true;
         lastX = x;
         lastZ = z;
         view = r.distance;
@@ -338,11 +423,22 @@ void Stream::update(D pos, const Rules &r) {
             std::lock_guard lock(guard);
             std::erase_if(jobs, [&](auto &job) { return !wanted.contains(job.t); });
         }
-        for (auto t : list)
-            if (!loaded.contains(t) && !pending.contains(t))
+        for (auto t : list) {
+            if (pending.contains(t) || dirty.contains(t))
+                continue;
+            auto current = loaded.find(t);
+            if (current == loaded.end())
                 request(t);
+            else if (current->second.stale)
+                request(t, true);
+        }
     }
-    for (int i = 0; i < r.uploads; i++) {
+    // Multiple local edits and whole network snapshots coalesce per tile.
+    for (Tile t : dirty)
+        if (wanted.contains(t))
+            request(t, true);
+    dirty.clear();
+    for (int i = 0; i < r.uploads;) {
         std::unique_lock lock(guard);
         if (failure)
             std::rethrow_exception(failure);
@@ -356,49 +452,79 @@ void Stream::update(D pos, const Rules &r) {
         if (it == pending.end() || it->second != res.generation)
             continue;
         pending.erase(it);
-        int lo = Top + 1, hi = Bottom;
-        for (auto &v : res.vertices) {
-            lo = std::min(lo, int(v.y));
-            hi = std::max(hi, int(v.y) + 1);
-        }
         auto &slot = loaded[res.t];
         if (slot.id)
             gpu.erase(slot.id);
-        slot = {res.generation, std::move(res.patch), lo, hi, res.vertices.size()};
+        slot = {res.generation, std::move(res.patch), res.low, res.high, res.vertices.size()};
+        if (slot.patch)
+            nearTiles[nearSlot(res.t.x, res.t.z)] = slot.patch.get();
         if (!res.vertices.empty())
-            gpu.upload(slot.id, res.vertices);
+            gpu.uploadQuads(slot.id, res.vertices);
+        changed = true;
+        ++i;
     }
-    std::erase_if(loaded, [&](auto &item) {
-        auto &[t, v] = item;
-        if (wanted.contains(t))
-            return false;
-        if (!pending.empty() && t.contains(x, z, r.distance * 16 + 32))
-            return false;
-        gpu.erase(v.id);
-        return true;
-    });
+    if (moved || pending.empty()) {
+        std::erase_if(loaded, [&](auto &item) {
+            auto &[t, v] = item;
+            if (wanted.contains(t))
+                return false;
+            if (!pending.empty() && t.contains(x, z, r.distance * 16 + 32))
+                return false;
+            auto &ptr = nearTiles[nearSlot(t.x, t.z)];
+            if (ptr == v.patch.get())
+                ptr = nullptr;
+            gpu.erase(v.id);
+            changed = true;
+            return true;
+        });
+    }
 }
 void Stream::set(Cell c, int b) {
     if (c.y <= Bottom || c.y > Top || !world.inside(c.x, c.z) || b < 0 || b > 31 ||
         (b && world.r.mat[b].name.empty()))
         return;
-    edits[world.canonical(c)] = b;
+    auto primary = world.canonical(c);
+    auto [it, inserted] = edits.try_emplace(primary, b);
+    if (!inserted && it->second == b)
+        return;
+    if (world.r.mat[it->second].light || world.r.mat[b].light) {
+        ++lightVersion;
+        if (world.r.mat[b].light)
+            lightSources[primary] = b;
+        else
+            lightSources.erase(primary);
+    }
+    it->second = b;
     if (lastX == INT_MIN)
         return;
-    c = world.nearby(c, lastX, lastZ);
+    c = world.nearby(primary, lastX, lastZ);
     for (int x = snap(c.x - 1, N); x <= c.x + 1; x += N)
         for (int z = snap(c.z - 1, N); z <= c.z + 1; z += N) {
             Tile t{x, z};
+            if (auto resident = loaded.find(t); resident != loaded.end()) {
+                resident->second.stale = true;
+                // Workers read immutable snapshots. Only clone while a prior remesh is in flight.
+                auto &patch = resident->second.patch;
+                if (patch.use_count() != 1) {
+                    patch = std::make_shared<Patch>(*patch);
+                    nearTiles[nearSlot(x, z)] = patch.get();
+                }
+                patch->at(c.x - x, c.z - z).put(c.y, c.y, b, true);
+            }
             if (wanted.contains(t))
-                request(t, true);
+                dirty.insert(t);
         }
 }
 Stack *Stream::stack(int x, int z) {
-    Tile t{snap(x, N), snap(z, N)};
-    auto i = loaded.find(t);
-    if (i == loaded.end())
-        return nullptr;
-    return &i->second.patch->at(x - t.x, z - t.z);
+    auto p = nearTiles[nearSlot(x, z)];
+    if (!p || !p->t.contains(x, z)) {
+        // A large teleport can briefly keep two patches sharing a direct-mapped slot.
+        auto it = loaded.find({snap(x, N), snap(z, N)});
+        if (it == loaded.end())
+            return nullptr;
+        p = it->second.patch.get();
+    }
+    return &p->at(x - p->t.x, z - p->t.z);
 }
 int Stream::floor(int x, int z) {
     auto c = stack(x, z);
@@ -412,62 +538,95 @@ int Stream::block(Cell c) {
     auto s = stack(c.x, c.z);
     if (!s)
         return Bedrock;
-    if (auto i = edits.find(world.canonical(c)); i != edits.end())
-        return i->second;
-    int b = s->at(c.y);
-    return b == Stone && c.y < s->base - 2 ? world.mineral(c.x, c.y, c.z) : b;
+    // The resident stack already includes edits, even during asynchronous meshing.
+    for (auto run = s->runs.rbegin(); run != s->runs.rend(); ++run) {
+        if (c.y < run->lo)
+            continue;
+        if (c.y > run->hi)
+            return Air;
+        if (run->b == Stone && !run->placed && c.y < s->base - 2)
+            return world.mineral(c.x, c.y, c.z);
+        return run->b;
+    }
+    return Air;
 }
-std::vector<Draw> Stream::visible(D eye, const glm::mat4 &vp) {
-    std::vector<Draw> out;
-    auto m = glm::transpose(vp);
-    std::array planes = {m[3] + m[0], m[3] - m[0], m[3] + m[1], m[3] - m[1], m[2], m[3] - m[2]};
+void Stream::rebuildBounds() {
+    bounds.clear();
+    bounds.reserve(loaded.size());
+    // During LOD changes, draw an old parent until all its new children are ready.
+    // Mark overlapping requests once rather than scanning pending for every tile.
+    std::set<Tile> awaiting;
+    // On the initial load no obsolete parent/child tiles exist.
+    bool transitioning = !pending.empty() && loaded.size() + pending.size() > wanted.size();
+    if (transitioning)
+        for (const auto &[t, _] : pending) {
+            if (loaded.contains(t))
+                continue;
+            for (int s = t.step; s <= 64; s *= 2)
+                awaiting.insert({snap(t.x, N * s), snap(t.z, N * s), s});
+        }
     for (auto &[t, v] : loaded) {
         if (!v.count)
             continue;
-        if (!wanted.contains(t)) {
-            // Keep the old surface until the replacement level is complete.
-            bool covered = true;
-            for (auto &[next, id] : pending)
-                if (t.contains(next.x, next.z) || next.contains(t.x, t.z)) {
-                    covered = false;
+        if (awaiting.empty() && transitioning && !wanted.contains(t))
+            continue;
+        if (!awaiting.empty()) {
+            bool needParent = false, coveredByOld = false;
+            for (int s = t.step * 2; s <= 64; s *= 2) {
+                Tile parent{snap(t.x, N * s), snap(t.z, N * s), s};
+                if (pending.contains(parent))
+                    needParent = true;
+                if (awaiting.contains(parent) && loaded.contains(parent) && !wanted.contains(parent)) {
+                    coveredByOld = true;
                     break;
                 }
-            if (covered)
-                continue;
-        } else if (!pending.empty()) {
-            bool parent = false;
-            for (int step = t.step * 2; step <= 64; step *= 2) {
-                Tile old{snap(t.x, N * step), snap(t.z, N * step), step};
-                if (loaded.contains(old) && !wanted.contains(old)) {
-                    for (auto &[nt, id] : pending)
-                        if (old.contains(nt.x, nt.z)) {
-                            parent = true;
-                            break;
-                        }
-                }
-                if (parent)
-                    break;
             }
-            if (parent)
+            if (coveredByOld)
+                continue;
+            if (!wanted.contains(t) && !needParent && !awaiting.contains(t))
                 continue;
         }
-        V offset = D(t.x, 0, t.z) - eye;
-        V extent(t.step * N * .5f, (v.high - v.low) * .5f + 3, t.step * N * .5f);
-        V center = offset + V(extent.x, (v.high + v.low) * .5f, extent.z);
+        float half = t.step * N * .5f;
+        bounds.push_back({v.id, t.x, t.z, V(half, (v.high - v.low) * .5f + 3, half), (v.high + v.low) * .5f});
+    }
+    changed = false;
+    validView = false;
+}
+std::span<const Draw> Stream::visible(D eye, const glm::mat4 &vp) {
+    if (changed)
+        rebuildBounds();
+    if (validView && eye == previousEye && vp == previousVP)
+        return drawCache;
+    previousVP = vp;
+    previousEye = eye;
+    validView = true;
+    auto &out = drawCache;
+    out.clear();
+    out.reserve(bounds.size());
+    auto m = glm::transpose(vp);
+    std::array planes = {m[3] + m[0], m[3] - m[0], m[3] + m[1], m[3] - m[1], m[2], m[3] - m[2]};
+    std::array<V, 6> absolutes;
+    for (int i = 0; i < 6; i++)
+        absolutes[i] = glm::abs(V(planes[i]));
+    for (const auto &v : bounds) {
+        V offset = D(v.x, 0, v.z) - eye;
+        V extent = v.extent, center = offset + V(extent.x, v.centerY, extent.z);
         if (world.r.round()) {
-            float dx = std::abs(center.x) + extent.x, dz = std::abs(center.z) + extent.z;
-            float radius = world.r.radius;
+            float dx = std::abs(center.x) + extent.x, dz = std::abs(center.z) + extent.z,
+                  radius = world.r.radius;
             float drop = (dx * dx + dz * dz) /
                          (radius + std::sqrt(std::max(1.f, radius * radius - dx * dx - dz * dz)));
             center.y -= drop * .5f;
             extent.y += drop * .5f;
         }
         bool ok = true;
-        for (auto q : planes)
-            if (glm::dot(V(q), center) + q.w + glm::dot(glm::abs(V(q)), extent) < 0) {
+        for (int i = 0; i < 6; ++i) {
+            auto q = planes[i];
+            if (glm::dot(V(q), center) + q.w + glm::dot(absolutes[i], extent) < 0) {
                 ok = false;
                 break;
             }
+        }
         if (ok)
             out.push_back({v.id, offset});
     }

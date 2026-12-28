@@ -30,7 +30,7 @@ void main(){
     vec3 zenith=mix(vec3(.012,.024,.10),vec3(.14,.46,.79),day);
     vec3 sky=mix(horizon(),zenith,smoothstep(0.,.9,pow(h,.55)));
     float a=dot(v,pc.sun.xyz);
-    sky+=stars(v.xz/(h+.15)*155.)*(1.-day)*smoothstep(.03,.25,h);
+    if(day<1.)sky+=stars(v.xz/(h+.15)*155.)*(1.-day)*smoothstep(.03,.25,h);
     sky+=vec3(1.,.76,.39)*pow(max(a,0.),55.)*.38*day;
     if(a>.9986)sky=vec3(1.,.96,.79);
     if(a<-.999)sky=vec3(.83,.91,1.);

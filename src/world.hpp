@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include "earth/earth.hpp"
 #include <glm/glm.hpp>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -49,18 +50,56 @@ struct Terrain {
     std::unique_ptr<Earth> raster;
     mutable std::mutex io;
     explicit Terrain(const Rules &config, bool preview = false);
-    Column column(int x, int z) const;
-    Column sample(D p, double lat, double hOverride = 1e9) const;
+    Column column(int x, int z, bool caves = true) const;
+    Column sample(D p, double lat, double hOverride = 1e9, bool caves = true) const;
     int mineral(int x, int y, int z) const;
     std::vector<Tree> trees(int x, int z, int size) const;
     bool inside(int x, int z) const;
 };
 struct Run {
-    int lo, hi, b;
-    bool placed = false;
+    // Every legal world height fits in 16 bits. Keep eight bands per column
+    // resident without turning the inline buffer into a large memory cost.
+    int16_t lo, hi;
+    uint8_t b;
+    bool placed;
+    Run() = default;
+    constexpr Run(int bottom, int top, int material, bool edited = false)
+        : lo(int16_t(bottom)), hi(int16_t(top)), b(uint8_t(material)), placed(edited) {}
+};
+// Generated columns generally fit inline. Repeated edits can split them into
+// more runs, so grow only those columns that exceed the inline capacity.
+static_assert(Bottom >= INT16_MIN && Top <= INT16_MAX && sizeof(Block) == 1);
+class RunList {
+  public:
+    RunList() = default;
+    RunList(const RunList &);
+    RunList &operator=(const RunList &);
+
+    Run *begin() { return overflow_ ? overflow_.get() : inlineRuns_.data(); }
+    const Run *begin() const { return overflow_ ? overflow_.get() : inlineRuns_.data(); }
+    Run *end() { return begin() + size_; }
+    const Run *end() const { return begin() + size_; }
+    auto rbegin() const { return std::reverse_iterator(end()); }
+    auto rend() const { return std::reverse_iterator(begin()); }
+    const Run &back() const { return *(end() - 1); }
+    Run &operator[](std::size_t i) { return begin()[i]; }
+    const Run &operator[](std::size_t i) const { return begin()[i]; }
+    std::size_t size() const { return size_; }
+    bool empty() const { return size_ == 0; }
+
+  private:
+    void resize(std::size_t);
+
+    std::array<Run, 8> inlineRuns_;
+    std::unique_ptr<Run[]> overflow_;
+    uint32_t size_ = 0;
+    uint32_t capacity_ = inlineRuns_.size();
+
+    friend struct Stack;
+    friend struct Patch;
 };
 struct Stack {
-    std::vector<Run> runs;
+    RunList runs;
     int biome = 0, base = 0;
     void put(int lo, int hi, int b, bool placed = false);
     int at(int y) const;

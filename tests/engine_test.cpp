@@ -5,6 +5,60 @@ void check(bool pass, const char *message) {
     if (!pass)
         throw std::runtime_error(message);
 }
+// Compare each unit face covered by the merged rectangles with a direct
+// occupancy check, including holes, cliffs, overhangs and the one-cell halo.
+void validateCoverage() {
+    Rules r;
+    r.mode = Flat;
+    r.ores = 0;
+    Terrain world(r);
+    Edits edits;
+    for (int z = -1; z <= N; ++z)
+        for (int x = -1; x <= N; ++x) {
+            int height = ((x + 2) / 4 + (z + 2) / 5) % 6;
+            for (int y = 0; y < height; y++)
+                edits[{x, r.flatHeight + 1 + y, z}] = Brick;
+            if (x % 7 == 0 || z % 6 == 0)
+                edits[{x, r.flatHeight - 1, z}] = Air;
+            if (z % 5 == 1)
+                edits[{x, r.flatHeight + 8, z}] = Planks;
+        }
+    Patch patch(world, {0, 0, 1}, edits);
+    const I normal[] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    using Face = std::tuple<int, int, int, int>;
+    std::set<Face> expected;
+    for (int z = 0; z < N; z++)
+        for (int x = 0; x < N; x++)
+            for (int y = r.flatHeight - 2; y <= r.flatHeight + 8; y++) {
+                if (!patch.at(x, z).at(y))
+                    continue;
+                for (int f = 0; f < 6; f++) {
+                    I n = normal[f];
+                    if (!patch.at(x + n.x, z + n.z).at(y + n.y))
+                        expected.insert({x, y, z, f});
+                }
+            }
+    auto mesh = triangulate(world, patch);
+    check(mesh.size() % 4 == 0, "Incomplete quad");
+    for (size_t i = 0; i < mesh.size(); i += 4) {
+        int f = int(mesh[i].info >> 8);
+        check(f >= 0 && f < 6, "Invalid face index");
+        auto point = [&](size_t j) {
+            auto v = mesh.at(i + j);
+            return I(v.x, v.y, v.z);
+        };
+        auto start = point(0), end = point(2);
+        I positive = glm::max(normal[f], I{0});
+        I last = end + glm::abs(normal[f]);
+        check(glm::all(glm::greaterThan(last, start)), "Degenerate face");
+        for (int x = start.x; x < last.x; ++x)
+            for (int y = start.y; y < last.y; ++y)
+                for (int z = start.z; z < last.z; ++z)
+                    check(expected.erase({x - positive.x, y - positive.y, z - positive.z, f}) == 1,
+                          "Duplicate or hidden unit face");
+    }
+    check(expected.empty(), "Missing exposed unit face");
+}
 void validateMesh() {
     Rules r;
     r.mode = Flat;
@@ -12,22 +66,25 @@ void validateMesh() {
     Terrain world(r);
     Patch p(world, {0, 0, 1}, {});
     Mesh baseline = triangulate(world, p);
-    check(baseline.size() == N * 6, "Flat top should merge across entire rows");
+    check(baseline.size() == 4, "Flat top should merge into one full tile");
     const V normals[] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
     Patch changed(world, {0, 0, 1},
                   {{{1, r.flatHeight, 1}, Air}, {{2, r.flatHeight + 1, 2}, Torch}, {{6, Top, 3}, Snow}});
     auto mesh = triangulate(world, changed);
     std::array<int, 6> faces{};
-    for (size_t i = 0; i < mesh.size(); i += 3) {
+    for (size_t i = 0; i < mesh.size(); i += 4) {
         auto get = [&](size_t j) {
             auto v = mesh.at(i + j);
             return V(v.x, v.y, v.z);
         };
         auto n = glm::cross(get(1) - get(0), get(2) - get(0));
         int face = (mesh[i].info >> 8) & 7;
-        check(face < 6 && glm::dot(n, normals[face]) > 0, "Reversed or degenerate triangle");
+        check(face < 6 && glm::dot(n, normals[face]) > 0 &&
+                  glm::dot(glm::cross(get(2) - get(0), get(3) - get(0)), normals[face]) > 0,
+              "Reversed or degenerate triangle");
         faces[face]++;
-        check(mesh[i].info == mesh[i + 1].info && mesh[i].info == mesh[i + 2].info,
+        check(mesh[i].info == mesh[i + 1].info && mesh[i].info == mesh[i + 2].info &&
+                  mesh[i].info == mesh[i + 3].info,
               "Material varies within a triangle");
     }
     for (int n : faces)
@@ -95,6 +152,44 @@ void play(SDL_Window *w) {
     ready();
     frame();
     check(g.stream.block(first->cell) == Torch, "Place torch");
+    check(g.stream.lightSources.contains(first->cell), "Torch is indexed");
+    // All four tiles sharing a corner must see a consistent edit, including
+    // when an earlier snapshot is with the worker.
+    Cell corner{0, 26, 0};
+    g.stream.set(corner, Torch);
+    check(!g.stream.complete() && g.stream.dirty.size() == 4, "Corner invalidation");
+    g.prepare(o, false);
+    for (int n = 0; n < 128; ++n)
+        g.stream.set(corner, n % 2 ? Stone : Air);
+    check(g.stream.block(corner) == Stone, "Latest edit immediately visible");
+    check(!g.stream.lightSources.contains(corner), "Removed light not retained");
+    ready();
+    for (int x : {-N, 0})
+        for (int z : {-N, 0})
+            check(g.stream.loaded.at({x, z, 1}).patch->at(-x, -z).at(26) == Stone, "Stale halo snapshot");
+    auto saved = g.stream.loaded.at({0, 0, 1}).patch;
+    g.stream.set(corner, Air);
+    ready();
+    check(saved->at(0, 0).at(26) == Stone && g.stream.block(corner) == Air, "Mutated in-flight patch");
+    // A tile can return before its obsolete edit mesh finishes.
+    g.stream.set(corner, Brick);
+    g.p.pos.x += 512;
+    g.prepare(o, false);
+    g.p.pos.x -= 512;
+    ready();
+    frame();
+    check(g.stream.block(corner) == Brick, "Teleport lost pending edit");
+    check(g.stream.stack(0, 0) && g.stream.stack(0, 0)->at(26) == Brick, "Wrong direct-mapped patch");
+    // Exercise both halves of a 16-bit index-buffer split.
+    std::vector<Vertex> split(4 * 16385, Vertex{0, 0, 0, ~0u, 255});
+    gpu.uploadQuads(4, split);
+    Push push{};
+    push.vp = glm::mat4(1);
+    push.params = {0, 256, 0, 1};
+    Draw draw{4, {}};
+    gpu.render(push, std::span(&draw, 1), {});
+    gpu.erase(4);
+
     g.p.flying = true;
     g.p.pos.y += 5;
     for (int k = 0; k < 8; k++) {
@@ -126,6 +221,7 @@ void play(SDL_Window *w) {
 int main(int argc, char **argv) {
     try {
         validateMesh();
+        validateCoverage();
         if (argc == 1)
             return 0;
         check(std::string_view(argv[1]) == "--gpu", "Unknown test argument");

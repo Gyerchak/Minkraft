@@ -1,6 +1,8 @@
 #include "life.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
 #include <numbers>
 #include <random>
 #include <string_view>
@@ -181,10 +183,37 @@ template <class Emit> void pose(const Mob &m, double time, V origin, Emit emit) 
   model(m.kind, m.feet - origin, m.yaw, std::sin(m.phase) * amount,
         .036 * amount * std::abs(std::sin(m.phase)), std::sin(time * 1.74 + m.phase * .28), 0, emit);
 }
-void append(std::vector<Vertex> &out, const Part &p, bool hurt) {
+// Eye-relative Vulkan clip volume, z between zero and w. Expand the planes
+// by 5 m for limbs and the shader's downward bend (under 1.7 m at 182 m).
+struct Frustum {
+  std::array<glm::dvec4, 6> planes;
+  explicit Frustum(const glm::mat4 &vp) {
+    auto r = glm::transpose(glm::dmat4(vp));
+    planes = {r[3] + r[0], r[3] - r[0], r[3] + r[1], r[3] - r[1], r[2], r[3] - r[2]};
+    for (auto &p : planes)
+      p.w += 5. * glm::length(V(p));
+  }
+  bool outside(V feet) const {
+    for (const auto &plane : planes)
+      if (glm::dot(plane, glm::dvec4(feet, 1.)) < 0.)
+        return true;
+    return false;
+  }
+};
+
+// Curvature perturbs face orientation by roughly distance/radius. Use twice
+// that error in the plane test plus a margin for limb extents and float rounding.
+double tolerance(V feet) {
+  const double d = glm::length(feet) + 3.;
+  return .02 + 2. * d * d / 10000.;
+}
+
+void append(std::vector<Vertex> &out, const Part &p, bool hurt, double margin) {
   for (int axis = 0; axis < 3; ++axis)
     for (int sign : {1, -1}) {
       V normal = p.frame[axis] * double(sign);
+      if (glm::dot(normal, p.center) + p.half[axis] > margin)
+        continue;
       int major = 0;
       for (int i = 1; i < 3; i++)
         if (std::abs(normal[i]) > std::abs(normal[major]))
@@ -204,9 +233,9 @@ void append(std::vector<Vertex> &out, const Part &p, bool hurt) {
             const V top = center + v * (1. - row * .25);
             const V a = top + u * (col * .25 - 1.), right = top + u * (end * .25 - 1.);
             const V down = .25 * v;
+            Color color = pixel(line[col]);
             for (V point : {a - down, right - down, right, a - down, right, a})
-              out.push_back(
-                  {float(point.x), float(point.y), float(point.z), pixel(line[col]), (face << 8) | 255u});
+              out.push_back({float(point.x), float(point.y), float(point.z), color, (face << 8) | 255u});
             col = end;
           }
         }
@@ -345,21 +374,42 @@ void Life::step(double dt, V player, std::function<int(int, int)> surface, bool 
     m.feet.y += std::clamp(floorAt(m.feet) + 1. - m.feet.y, -dt * 7, dt * 7);
   }
 }
-std::vector<Vertex> Life::mesh(V eye, std::span<const Actor> peers) const {
-  auto &s = *state;
-  std::vector<Vertex> out;
-  out.reserve((s.mobs.size() + peers.size()) * 36 * 30);
-  for (auto &m : s.mobs)
-    pose(m, s.time, eye, [&](const Part &p) { append(out, p, m.hurt > 0); });
-  for (const auto &actor : peers) {
-    if (glm::distance(eye, actor.feet) > 180)
+namespace {
+void drawActors(std::vector<Vertex> &out, V eye, std::span<const Actor> peers, std::span<const Mob> mobs,
+                double time, const Frustum *frustum) {
+  out.clear();
+  auto margin = [&](V relative) {
+    return frustum ? tolerance(relative) : std::numeric_limits<double>::infinity();
+  };
+  for (const auto &m : mobs) {
+    const V relative = m.feet - eye;
+    if (frustum && frustum->outside(relative))
       continue;
-    double idle = std::sin(s.time * 1.6 + actor.color % 13);
-    model(
-        Player, actor.feet - eye, actor.yaw, 0, 0, idle, actor.color,
-        [&](const Part &p) { append(out, p, false); }, actor.face);
+    const auto bias = margin(relative);
+    pose(m, time, eye, [&](const Part &p) { append(out, p, m.hurt > 0, bias); });
   }
+  for (const auto &actor : peers) {
+    const V relative = actor.feet - eye;
+    if (glm::dot(relative, relative) > 180. * 180. || (frustum && frustum->outside(relative)))
+      continue;
+    const auto bias = margin(relative);
+    double idle = std::sin(time * 1.6 + actor.color % 13);
+    model(
+        Player, relative, actor.yaw, 0, 0, idle, actor.color,
+        [&](const Part &p) { append(out, p, false, bias); }, actor.face);
+  }
+}
+} // namespace
+std::vector<Vertex> Life::mesh(V eye, std::span<const Actor> peers) const {
+  std::vector<Vertex> out;
+  out.reserve((state->mobs.size() + peers.size()) * 36 * 30);
+  drawActors(out, eye, peers, state->mobs, state->time, nullptr);
   return out;
+}
+void Life::drawVisible(std::vector<Vertex> &out, V eye, std::span<const Actor> peers,
+                       const glm::mat4 &vp) const {
+  const Frustum frustum(vp);
+  drawActors(out, eye, peers, state->mobs, state->time, &frustum);
 }
 int Life::damage() { return std::exchange(state->pending, 0); }
 bool Life::hit(V eye, V unitDir, double reach) {

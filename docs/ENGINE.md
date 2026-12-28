@@ -21,7 +21,7 @@ The original user prompts, source grids, local preview cache, screenshots, journ
 | [game.hpp](../src/game.hpp) | Simulation, picking, inventory, saves and multiplayer integration |
 | [server.cpp](../src/net/server.cpp) | LAN peers, persistent coordinate edits, voice relay and rule files |
 
-A 32 × 32 near tile spanning 10,301 legal Y values would require 10,548,224 cells as a dense array. The engine instead stores intervals of solid material and water. A mined gap splits an interval. Air outside intervals costs no voxel storage. Only the exposed parts beside neighbouring intervals produce side geometry. A completely flat single-material tile with solid neighbours produces 32 merged top quads.
+A 32 × 32 near tile spanning 10,301 legal Y values would require 10,548,224 cells as a dense array. The engine instead stores intervals of solid material and water. A mined gap splits an interval. Air outside intervals costs no voxel storage. Only the exposed parts beside neighbouring intervals produce side geometry. The original row mesher produced 32 top quads for a flat tile with solid neighbours. The current mesher combines those rows into one rectangle. See [the performance report](PERFORMANCE.md).
 
 Terrain workers prioritise nearby tiles and hand bounded batches to the render thread. A job carries an edit snapshot. A generation counter rejects stale mesh uploads when a block changes before its predecessor finishes. Distant regions use coarser steps and simplified tree crowns. Coordinates are kept in double precision until camera-relative offsets reach Vulkan. Texture layers repeat once per metre across merged faces. Every layer gets a separate mip chain. Mining cracks are sampled within the surface shader so a second coplanar polygon cannot flicker against the block.
 
@@ -35,7 +35,7 @@ Two game clients connected to the bundled village plugin on loopback. A separate
 
 The Earth tests sampled Warsaw at 114.657 m, the Everest test point at 8,720.44 m and the Pacific test point at −3,019.5 m before applying game limits. These are interpolated raster samples. The test also checks the antimeridian and polar fallback. See [data attribution](../src/earth/DATA.md).
 
-### Short rendering sample
+### Original rendering sample at ce6a8cc
 
 The following measurements used an RTX 3060, a 1280 × 720 window, VSync on, medium quality, 64 px tiles and a 1,024 m view request. Each mode ran for 360 frames after the initial tile set was resident. The camera was stationary. The ready interval starts after device and world setup and excludes opening the source grids.
 
