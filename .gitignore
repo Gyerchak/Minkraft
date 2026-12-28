@@ -1,0 +1,7 @@
+/build*/
+/local/
+/saves/
+/screenshots/
+*.ppm
+*.spv
+*.log

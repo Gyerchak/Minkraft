@@ -1,0 +1,6 @@
+# Optional example rules for a small shared settlement.
+welcome Welcome to the village
+protect -5 -1299 -5 5 9000 5
+deny 31
+# Local testing only. Player names are not authenticated.
+operator Host
