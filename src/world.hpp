@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 namespace mk {
@@ -121,7 +122,7 @@ struct Patch {
     Tile t;
     std::array<Stack, (N + 2) * (N + 2)> stacks;
     Stack &at(int x, int z) { return stacks[(z + 1) * (N + 2) + x + 1]; }
-    Patch(const Terrain &, Tile, const Edits &);
+    Patch(const Terrain &, Tile, const Edits &, std::span<const Column> supplied = {});
 };
 struct Clock {
     double day, light, winter;

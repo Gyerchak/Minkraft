@@ -275,6 +275,28 @@ void stacksAndCaves() {
 }
 
 void globeLayout() {
+    Rules high;
+    auto original = high.key();
+    high.distance = MaxDistance;
+    high.quality = MaxQuality;
+    high.terrainGpu = -2;
+    high.workers = 32;
+    high.cacheMiB = 2048;
+    high.gpuIndex = 1;
+    high.validate();
+    require(high.key() == original, "GPU and view settings must not change world identity");
+    auto tiles = layout(-999980000, 999980000, high);
+    require(!tiles.empty() && tiles.size() < 4096, "High quality visible tile count is bounded");
+    for (int z = -16000; z <= 16000; z += 800)
+        for (int x = -16000; x <= 16000; x += 800) {
+            if (x * x + z * z > 16000 * 16000)
+                continue;
+            int covering = std::ranges::count_if(
+                tiles, [&](Tile t) { return t.contains(x - 999980000, z + 999980000); });
+            require(covering == 1, "High quality disk has an overlap or gap");
+        }
+    ++high.distance;
+    rejects([&] { high.validate(); }, "Reject oversized view distance");
     for (const int step : {1, 2, 4, 8, 32}) {
         for (int value = -81; value <= 81; ++value) {
             const int aligned = snap(value, step);

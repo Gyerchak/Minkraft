@@ -148,6 +148,12 @@ std::vector<Row> Menu::rows() {
             value = std::clamp(int64_t(value) + int64_t(a) * step, int64_t(lo), int64_t(hi));
         });
     };
+    auto distance = [&] {
+        add("DISTANCE", std::to_string(r.distance), [this](int sign) {
+            const int step = (r.distance > 256 || (r.distance == 256 && sign > 0)) ? 32 : 4;
+            r.distance = std::clamp(r.distance + sign * step, 4, MaxDistance);
+        });
+    };
     auto toggle = [&](std::string k, bool &value) {
         add(k, tr(value ? "ON" : "OFF"), [&value](int) { value = !value; });
     };
@@ -169,16 +175,16 @@ std::vector<Row> Menu::rows() {
             slider("SCALE", r.scale, .1, 20, .1);
         range("BORDER", r.limit, 0, 1000000000, 1024, " M");
     } else if (page == 0) {
-        range("DISTANCE", r.distance, 4, 256, 4);
+        distance();
         range("FOV", r.fov, 40, 105, 5);
         toggle("CLOUDS", r.clouds);
         toggle("HUD", r.showHud);
         slider("SENSITIVITY", r.sensitivity, .01, 2, .01);
         add("LANGUAGE", r.language, [this](int) { r.language = r.language == "en" ? "pl" : "en"; });
     } else if (page == 1) {
-        range("DISTANCE", r.distance, 4, 256, 4);
-        add("QUALITY", tr(std::array{"LOW", "MEDIUM", "HIGH"}[r.quality]),
-            [this](int a) { r.quality = (r.quality + a + 3) % 3; });
+        distance();
+        add("QUALITY", tr(std::array{"LOW", "MEDIUM", "HIGH", "ULTRA", "EXTREME", "MAX"}[r.quality]),
+            [this](int a) { r.quality = (r.quality + a + MaxQuality + 1) % (MaxQuality + 1); });
         range("FOV", r.fov, 40, 105, 5);
         toggle("CLOUDS", r.clouds);
         if (!paused) {
@@ -345,7 +351,7 @@ Push Menu::globe(Canvas &c) {
     float cx = (c.ox + c.s * 924) * 2 / c.w - 1, cy = (c.oy + c.s * 337) * 2 / c.h - 1, rad = c.s * 434 / c.h;
     rows[0] = glm::vec4(v * (rad * c.h / c.w), cx);
     rows[1] = glm::vec4(-u * rad, cy);
-    rows[2] = glm::vec4(-n * .4f, .5f);
+    rows[2] = glm::vec4(n * .4f, .5f);
     Push pc{};
     pc.vp = glm::transpose(rows);
     pc.extra = glm::vec4(n, r.round() ? 0 : -1);
@@ -359,7 +365,7 @@ void Menu::draw(Canvas &c, bool loading) {
     auto list = rows();
     c.text(80, 57, "MINKRAFT", 9, rgb(0x226568));
     c.text(80, 51, "MINKRAFT", 9, ivory);
-    c.text(82, 134, paused ? tr("PAUSED") : "PLANETARY EDITION   /   01", 2, mint);
+    c.text(82, 134, paused ? tr("PAUSED") : "PLANETARY EDITION   /   " MK_VERSION, 2, mint);
     for (int i = 0; i < 5; i++) {
         c.rect(80 + i * 96, 172, 94, 41, page == i ? mint : rgb(0x193342));
         c.text(127 + i * 96, 186, tr(tabs[i]), 2, page == i ? ink : dim, true);

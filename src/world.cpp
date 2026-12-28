@@ -8,6 +8,7 @@
 #include <fstream>
 #include <numbers>
 #include <stdexcept>
+#include <utility>
 namespace mk {
 constexpr double rad = std::numbers::pi / 180.;
 Frame::Frame(double lat, double lon) {
@@ -37,12 +38,37 @@ static uint32_t hash(int x, int y, int z, uint32_t s) {
 static double blend(double a, double b, double weight) {
     return a + (b - a) * weight;
 }
-static double noise(D p, double wavelength, uint32_t seed) {
+struct ScalarCorners {
+    uint32_t x, y, z;
+    std::array<double, 8> values;
+    bool valid = false;
+};
+
+static double noise(D p, double wavelength, uint32_t seed, [[maybe_unused]] ScalarCorners *cache = nullptr) {
     D a = p / wavelength, b = glm::floor(a), q = a - b;
     q = q * q * (3. - 2. * q);
     // Use wide lattice coordinates so very distant planar worlds retain detail.
     auto at = [&](int i) { return uint32_t(int64_t(b[i])); };
     uint32_t x = at(0) * 73856093u, y = at(1) * 19349663u, z = at(2) * 83492791u;
+#if !defined(__AVX2__)
+    if (cache) {
+        if (!cache->valid || cache->x != x || cache->y != y || cache->z != z) {
+            std::size_t next = 0;
+            for (auto zz : {z, z + 83492791u})
+                for (auto yy : {y, y + 19349663u})
+                    for (auto xx : {x, x + 73856093u})
+                        cache->values[next++] = mixbits(xx ^ yy ^ zz ^ seed);
+            cache->x = x;
+            cache->y = y;
+            cache->z = z;
+            cache->valid = true;
+        }
+        const auto &v = cache->values;
+        const auto a = blend(blend(v[0], v[1], q.x), blend(v[2], v[3], q.x), q.y);
+        const auto b = blend(blend(v[4], v[5], q.x), blend(v[6], v[7], q.x), q.y);
+        return blend(a, b, q.z) * (2. / 4294967296.) - 1.;
+    }
+#endif
     auto row = [&](uint32_t yz) {
         return blend(double(mixbits(x ^ yz)), double(mixbits((x + 73856093u) ^ yz)), q.x);
     };
@@ -51,8 +77,23 @@ static double noise(D p, double wavelength, uint32_t seed) {
 }
 // Four independent noise layers share the same point. SIMD across layers
 // keeps the eight-corner interpolation order identical to the scalar path.
+struct NoiseCorners {
+#if defined(__AVX2__)
+    __m128i x, y, z;
+    __m256d corner[8];
+    bool valid = false;
+#else
+    std::array<ScalarCorners, 4> corner;
+#endif
+};
+
+struct TerrainNoise {
+    NoiseCorners continent, hills, climate;
+};
+
+template <bool Cached>
 static std::array<double, 4> layers(D p, double scale, uint32_t seed, std::array<double, 4> wave,
-                                    std::array<uint32_t, 4> salt) {
+                                    std::array<uint32_t, 4> salt, NoiseCorners *cache) {
     std::array<double, 4> values;
 #if defined(__AVX2__)
     const auto period = _mm256_mul_pd(_mm256_loadu_pd(wave.data()), _mm256_set1_pd(scale));
@@ -82,21 +123,51 @@ static std::array<double, 4> layers(D p, double scale, uint32_t seed, std::array
     auto mix = [](__m256d a, __m256d b, __m256d f) {
         return _mm256_add_pd(a, _mm256_mul_pd(_mm256_sub_pd(b, a), f));
     };
-    auto row = [&](__m128i yz) {
-        return mix(hash(_mm_xor_si128(x, yz)),
-                   hash(_mm_xor_si128(_mm_add_epi32(x, _mm_set1_epi32(73856093)), yz)), u);
+    auto calculate = [&](__m256d *corner) {
+        const auto nextX = _mm_add_epi32(x, _mm_set1_epi32(73856093));
+        auto row = [&](__m128i yz) {
+            *corner++ = hash(_mm_xor_si128(x, yz));
+            *corner++ = hash(_mm_xor_si128(nextX, yz));
+        };
+        auto plane = [&](__m128i zz) {
+            const auto t = _mm_xor_si128(zz, seeds);
+            row(_mm_xor_si128(y, t));
+            row(_mm_xor_si128(_mm_add_epi32(y, _mm_set1_epi32(19349663)), t));
+        };
+        plane(z);
+        plane(_mm_add_epi32(z, _mm_set1_epi32(83492791)));
     };
-    auto plane = [&](__m128i zz) {
-        auto t = _mm_xor_si128(zz, seeds);
-        return mix(row(_mm_xor_si128(y, t)),
-                   row(_mm_xor_si128(_mm_add_epi32(y, _mm_set1_epi32(19349663)), t)), v);
+    auto interpolate = [&](const __m256d *corner) {
+        return mix(mix(mix(corner[0], corner[1], u), mix(corner[2], corner[3], u), v),
+                   mix(mix(corner[4], corner[5], u), mix(corner[6], corner[7], u), v), w);
     };
-    auto h = mix(plane(z), plane(_mm_add_epi32(z, _mm_set1_epi32(83492791))), w);
+    __m256d h;
+    if constexpr (Cached) {
+        auto sameCorners = [&] {
+            if (!cache->valid)
+                return false;
+            const auto xy = _mm_or_si128(_mm_xor_si128(cache->x, x), _mm_xor_si128(cache->y, y));
+            const auto xyz = _mm_or_si128(xy, _mm_xor_si128(cache->z, z));
+            return _mm_testz_si128(xyz, xyz) != 0;
+        };
+        if (!sameCorners()) {
+            calculate(cache->corner);
+            cache->x = x;
+            cache->y = y;
+            cache->z = z;
+            cache->valid = true;
+        }
+        h = interpolate(cache->corner);
+    } else {
+        __m256d corner[8];
+        calculate(corner);
+        h = interpolate(corner);
+    }
     _mm256_storeu_pd(values.data(),
                      _mm256_sub_pd(_mm256_mul_pd(h, _mm256_set1_pd(2. / 4294967296.)), _mm256_set1_pd(1.)));
 #else
     for (int i = 0; i < 4; i++)
-        values[i] = noise(p, wave[i] * scale, seed + salt[i]);
+        values[i] = noise(p, wave[i] * scale, seed + salt[i], Cached ? &cache->corner[i] : nullptr);
 #endif
     return values;
 }
@@ -126,14 +197,18 @@ Terrain::Terrain(const Rules &c, bool preview)
         biomes.push_back({name, i == 0 ? Basalt : i <= 4 ? Sand : i == 5 ? Stone : Snow, ~0u, 0});
     }
 }
-Column Terrain::sample(D p, double lat, double hOverride, bool caves) const {
+template <bool Cached>
+static Column sampleTerrain(const Rules &r, D p, double lat, double hOverride, bool caves,
+                            TerrainNoise *cache) {
     uint32_t seed = r.seed;
     auto n = [&](double wave, uint32_t k) { return noise(p, wave * r.scale, seed + k); };
     double h = hOverride;
     if (h == 1e9) {
         // Separate continental shelves, folded mountain belts, hills and local roughness.
-        auto a = layers(p, r.scale, seed, {1450000, 330000, 62500, 11000}, {1, 2, 3, 4});
-        auto b = layers(p, r.scale, seed, {790, 202, 57, 12}, {6, 7, 8, 9});
+        auto a = layers<Cached>(p, r.scale, seed, {1450000, 330000, 62500, 11000}, {1, 2, 3, 4},
+                                Cached ? &cache->continent : nullptr);
+        auto b = layers<Cached>(p, r.scale, seed, {790, 202, 57, 12}, {6, 7, 8, 9},
+                                Cached ? &cache->hills : nullptr);
         double land = a[0] * .65 + a[1] * .28 + a[2] * .17 + .085;
         double hills = b[0] * 88 + b[1] * 26 + b[2] * 6 + b[3] * 1.5;
         h = (land < 0 ? land * 3200. : land * 570.) + hills;
@@ -161,7 +236,8 @@ Column Terrain::sample(D p, double lat, double hOverride, bool caves) const {
     } else if (y > 2600) {
         biome = y > 4200 ? 71 : 70;
     } else {
-        auto climate = layers(p, r.scale, seed, {82000, 1600, 3700, 300}, {15, 18, 16, 17});
+        auto climate = layers<Cached>(p, r.scale, seed, {82000, 1600, 3700, 300}, {15, 18, 16, 17},
+                                      Cached ? &cache->climate : nullptr);
         int w = std::clamp(int(4 + climate[2] * 4.5 + climate[3] * 1.7), 0, 7);
         biome = y > 2000 && w < 4 ? 69 : temperature(climate[0], climate[1]) * 8 + w;
     }
@@ -175,6 +251,9 @@ Column Terrain::sample(D p, double lat, double hOverride, bool caves) const {
         }
     }
     return c;
+}
+Column Terrain::sample(D p, double lat, double hOverride, bool caves) const {
+    return sampleTerrain<false>(r, p, lat, hOverride, caves, nullptr);
 }
 // Use a whole number of 9 m tree cells per quarter turn. The two
 // orientations at a pole share the same underlying columns and edit keys.
@@ -356,7 +435,7 @@ void Stack::put(int lo, int hi, int b, bool placed) {
 int Stack::at(int y) const {
     for (auto i = runs.rbegin(); i != runs.rend(); ++i)
         if (y >= i->lo)
-            return y <= i->hi ? i->b : Air;
+            return y <= i->hi ? int(i->b) : Air;
     return Air;
 }
 int Stack::floor() const {
@@ -365,27 +444,57 @@ int Stack::floor() const {
             return i->hi;
     return Bottom;
 }
+static std::pair<int, int> columnRange(int origin, int step, int limit) {
+    int first = -1;
+    int last = N;
+    while (first <= last && origin + first * step < -limit)
+        ++first;
+    while (first <= last && origin + last * step >= limit)
+        --last;
+    return {first, last};
+}
+
 static void generateColumns(const Terrain &world, Tile tile, auto emit) {
+    TerrainNoise noiseCache;
+    const int limit = world.r.limit ? world.r.limit : 1000000000;
+    const auto [firstX, lastX] = columnRange(tile.x, tile.step, limit);
+    const auto [firstZ, lastZ] = columnRange(tile.z, tile.step, limit);
+    if (firstX > lastX || firstZ > lastZ)
+        return;
+    if (world.r.mode == Flat) {
+        const Column column{world.r.flatHeight, 35};
+        for (int z = firstZ; z <= lastZ; ++z)
+            for (int x = firstX; x <= lastX; ++x)
+                emit(x, z, column);
+        return;
+    }
+    if (!world.r.round()) {
+        for (int z = firstZ; z <= lastZ; ++z)
+            for (int x = firstX; x <= lastX; ++x) {
+                const D p(tile.x + x * tile.step, 19, tile.z + z * tile.step);
+                const double lat = 39 + noise(p, 92000, world.r.seed) * 39;
+                emit(x, z, sampleTerrain<true>(world.r, p, lat, 1e9, tile.step == 1, &noiseCache));
+            }
+        return;
+    }
+
     // Inside one spherical chart, directions share the same trigonometry
     // along rows and columns. Use the normal canonical mapping at polar cuts.
-    if (world.r.round() && tile.z - tile.step >= -world.circumference / 4 &&
-        tile.z + N * tile.step < world.circumference / 4) {
+    if (tile.z - tile.step >= -world.circumference / 4 && tile.z + N * tile.step < world.circumference / 4) {
         std::array<D, N + 2> horizontal;
         const double radius = world.circumference / (2 * std::numbers::pi);
-        for (int x = -1; x <= N; ++x) {
+        for (int x = firstX; x <= lastX; ++x) {
             double a = wrap(tile.x + x * tile.step, world.circumference) / radius;
             horizontal[x + 1] = world.frame.center * cos(a) + world.frame.east * sin(a);
         }
 
         auto directions = [&](auto write) {
-            for (int z = -1; z <= N; ++z) {
+            for (int z = firstZ; z <= lastZ; ++z) {
                 double b = (tile.z + z * tile.step) / radius;
                 const double factor = cos(b);
                 const D offset = world.frame.south * sin(b);
-                for (int x = -1; x <= N; ++x) {
-                    if (world.inside(tile.x + x * tile.step, tile.z + z * tile.step))
-                        write(x, z, horizontal[x + 1] * factor + offset);
-                }
+                for (int x = firstX; x <= lastX; ++x)
+                    write(x, z, horizontal[x + 1] * factor + offset);
             }
         };
         if (world.r.mode == Real) {
@@ -416,27 +525,29 @@ static void generateColumns(const Terrain &world, Tile tile, auto emit) {
             for (std::size_t i = 0; i < count; ++i) {
                 const auto &p = locations[i];
                 emit(p.x, p.z,
-                     world.sample(p.direction * double(world.r.radius), p.lat, p.height, tile.step == 1));
+                     sampleTerrain<true>(world.r, p.direction * double(world.r.radius), p.lat, p.height,
+                                         tile.step == 1, &noiseCache));
             }
         } else {
             directions([&](int x, int z, D dir) {
                 const double lat = asin(std::clamp(dir.y, -1., 1.)) / rad;
-                emit(x, z, world.sample(dir * double(world.r.radius), lat, 1e9, tile.step == 1));
+                emit(x, z,
+                     sampleTerrain<true>(world.r, dir * double(world.r.radius), lat, 1e9, tile.step == 1,
+                                         &noiseCache));
             });
         }
         return;
     }
 
-    for (int z = -1; z <= N; ++z)
-        for (int x = -1; x <= N; ++x) {
+    for (int z = firstZ; z <= lastZ; ++z)
+        for (int x = firstX; x <= lastX; ++x) {
             int a = tile.x + x * tile.step, b = tile.z + z * tile.step;
-            if (world.inside(a, b))
-                emit(x, z, world.column(a, b, tile.step == 1));
+            emit(x, z, world.column(a, b, tile.step == 1));
         }
 }
 
-Patch::Patch(const Terrain &world, Tile key, const Edits &edits) : t(key) {
-    generateColumns(world, t, [&](int x, int z, Column c) {
+Patch::Patch(const Terrain &world, Tile key, const Edits &edits, std::span<const Column> supplied) : t(key) {
+    const auto initialize = [&](int x, int z, Column c) {
         auto &v = at(x, z);
         v.biome = c.biome;
         v.base = c.h;
@@ -457,7 +568,24 @@ Patch::Patch(const Terrain &world, Tile key, const Edits &edits) : t(key) {
         v.runs.resize(static_cast<std::size_t>(next - v.runs.begin()));
         if (t.step == 1 && c.caveLo <= c.caveHi)
             v.put(c.caveLo, c.caveHi, Air);
-    });
+    };
+    if (supplied.empty()) {
+        generateColumns(world, t, initialize);
+    } else {
+        if (t.step <= 1 || supplied.size() != stacks.size())
+            throw std::invalid_argument("Supplied columns require a complete coarse patch");
+        const int limit = world.r.limit ? world.r.limit : 1000000000;
+        const auto [firstX, lastX] = columnRange(t.x, t.step, limit);
+        const auto [firstZ, lastZ] = columnRange(t.z, t.step, limit);
+        for (int z = firstZ; z <= lastZ; ++z)
+            for (int x = firstX; x <= lastX; ++x) {
+                const auto c = supplied[(z + 1) * (N + 2) + x + 1];
+                if (c.h <= Bottom || c.h > Top || c.biome < 0 ||
+                    static_cast<std::size_t>(c.biome) >= world.biomes.size())
+                    throw std::invalid_argument("Invalid supplied terrain column");
+                initialize(x, z, c);
+            }
+    }
     if (t.step != 1)
         return;
     const auto column = [&](int x, int z) {

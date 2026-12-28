@@ -76,6 +76,7 @@ void gameplay(const Rules &config, Gpu &gpu, std::string shot, int count) {
         if (gpu.lastGpuMs() > 0)
             gpuTime.push_back(gpu.lastGpuMs());
     }
+    std::cout << "mdi_calls=" << gpu.lastMdiCalls() << "\n";
     report("uncapped_frame", frames);
     if (!gpuTime.empty())
         report("gpu", gpuTime);
@@ -101,8 +102,18 @@ void gameplay(const Rules &config, Gpu &gpu, std::string shot, int count) {
         SDL_PumpEvents();
     }
     report("stream_32m", walk);
-    game.p.pos = home;
-    settle();
+    std::vector<double> back;
+    for (int i = 1; i <= 24; i++) {
+        game.p.pos = home;
+        game.p.pos.z -= (24 - i) * 32;
+        start = Time::now();
+        settle();
+        back.push_back(elapsed(start));
+        SDL_PumpEvents();
+    }
+    report("return_32m", back);
+    std::cout << "cache_hits=" << stream.cacheHits << " compute_tiles=" << stream.computeTiles
+              << " workers=" << stream.workerCount() << "\n";
     int y = stream.floor(6, 6) + 2;
     for (int i = 0; i < 40; ++i) {
         start = Time::now();
@@ -132,6 +143,14 @@ int main(int argc, char **argv) {
             r.mode = std::stoi(argv[1]);
         if (argc > 2)
             r.distance = std::stoi(argv[2]);
+        if (argc > 5)
+            r.quality = std::stoi(argv[5]);
+        if (argc > 6)
+            r.terrainGpu = std::stoi(argv[6]);
+        if (argc > 7)
+            r.cacheMiB = std::stoi(argv[7]);
+        if (argc > 8)
+            r.workers = std::stoi(argv[8]);
         r.vsync = false;
         r.finish();
         std::cout << "mode=" << modes.at(r.mode) << " distance=" << r.distance << " seed=" << r.seed << "\n";

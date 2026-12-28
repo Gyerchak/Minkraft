@@ -45,6 +45,16 @@ Options parse(Rules &r, int argc, char **argv) {
             r.vsync = false;
         else if (a == "--gpu")
             r.gpuIndex = std::stoi(arg());
+        else if (a == "--dual")
+            r.terrainGpu = -2;
+        else if (a == "--terrain-gpu")
+            r.terrainGpu = std::stoi(arg());
+        else if (a == "--workers")
+            r.workers = std::stoi(arg());
+        else if (a == "--cache-mib")
+            r.cacheMiB = std::stoi(arg());
+        else if (a == "--uploads")
+            r.uploads = std::stoi(arg());
         else if (a == "--list-gpus")
             o.listGpus = true;
         else if (a == "--stats")
@@ -72,7 +82,8 @@ Options parse(Rules &r, int argc, char **argv) {
         else if (a == "--help") {
             std::cout << "minkraft [--world planet|earth|flat|endless] [--seed N] [--lat DEG --lon DEG]\n"
                          "[--config FILE] [--style 0|1|2] [--join HOST --port PORT --name NAME]\n"
-                         "[--list-gpus] [--gpu INDEX]\n"
+                         "[--list-gpus] [--gpu INDEX] [--terrain-gpu INDEX | --dual] [--workers N] "
+                         "[--cache-mib MB] [--uploads N]\n"
                          "[--distance CHUNKS --quality 0|1|2 --tiles SIZE --pack DIR --no-vsync]\n"
                          "[--frames N --capture PATH.ppm --lift M --yaw DEG --pitch DEG --seconds N --stats "
                          "--hide-ui --demo --menu]\n";
@@ -174,6 +185,10 @@ int run(SDL_Window *w, Rules &r, Options &o) {
                 if (action == Exit)
                     quit = true;
                 if (action == Start) {
+                    if (r.mode == Real && (!fs::is_regular_file(r.cop) || !fs::is_regular_file(r.gebco))) {
+                        menu.notice = "EARTH DATA MISSING";
+                        continue;
+                    }
                     const auto oldPack = currentPack;
                     start();
                     if (oldPack != currentPack)
@@ -292,6 +307,10 @@ int run(SDL_Window *w, Rules &r, Options &o) {
             std::cout << std::format(", GPU median {:.3f} ms", gpuSamples[gpuSamples.size() / 2]);
         }
         std::cout << '\n';
+        if (game)
+            std::cout << "Streaming workers " << game->stream.workerCount() << ", cache hits "
+                      << game->stream.cacheHits << ", compute tiles " << game->stream.computeTiles
+                      << ", indirect calls " << gpu->lastMdiCalls() << "\n";
         if (game && game->client)
             std::cout << "LAN: " << game->client->status() << '\n';
     }
@@ -300,6 +319,10 @@ int run(SDL_Window *w, Rules &r, Options &o) {
 } // namespace mk
 int main(int argc, char **argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--version") {
+            std::cout << "Minkraft " << MK_VERSION << "\n";
+            return 0;
+        }
         // Find assets next to a packaged binary or above an in-tree build.
         namespace fs = std::filesystem;
         auto dir = fs::canonical("/proc/self/exe").parent_path();

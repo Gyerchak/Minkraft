@@ -205,6 +205,15 @@ void play(SDL_Window *w) {
     ready();
     frame();
     check(g.stream.block(first->cell) == Torch, "Edit survives unloading and remeshing");
+    check(g.stream.cacheHits > 0, "Return traversal did not reuse resident tiles");
+    check(g.stream.cacheBytes <= g.stream.cacheLimit, "Inactive cache exceeded its budget");
+    g.p.pos.x += 1024;
+    ready();
+    check(!g.stream.stack(0, 0), "Old player tile still active");
+    g.stream.set(corner, Copper);
+    g.p.pos.x -= 1024;
+    ready();
+    check(g.stream.block(corner) == Copper, "Offscreen edit lost on cache restore");
     ui.paused = true;
     frame();
     check(key(SDL_SCANCODE_ESCAPE) == Resume, "Resume game");
@@ -217,6 +226,46 @@ void play(SDL_Window *w) {
     SDL_SyncWindow(w);
     frame();
     frame();
+}
+void testCompute(SDL_Window *window) {
+    Rules r;
+    r.finish();
+    auto pack = loadPack(r.pack, r.tileSize);
+    Gpu gpu(window, false, pack, r.tileSize);
+    check(gpu.deviceIndex() >= 0, "Renderer has no GPU index");
+    if (!gpu.description().contains("| FP64")) {
+        std::cout << "No FP64 compute on selected adapter, skipping optional path\n";
+        return;
+    }
+    auto compute = gpu.terrainDevice(gpu.deviceIndex());
+    for (int mode : {Planet, Endless}) {
+        r.mode = mode;
+        r.seed = -374;
+        r.scale = .1;
+        Terrain world(r);
+        Tile t{-1024, -80, 8};
+        std::array<SurfacePoint, (N + 2) * (N + 2)> points;
+        std::array<SurfaceResult, (N + 2) * (N + 2)> results;
+        Stream::Grid columns;
+        for (int z = -1; z <= N; ++z)
+            for (int x = -1; x <= N; ++x) {
+                int a = t.x + x * t.step, b = t.z + z * t.step;
+                auto p = world.canonical({a, 0, b});
+                D dir = world.frame.direction(p.x, p.z, world.circumference / tau);
+                D v = r.round() ? dir * double(r.radius) : D(a, 19, b);
+                points[(z + 1) * (N + 2) + x + 1] = {v.x, v.y, v.z, Frame::location(dir).x};
+            }
+        compute->generate(points, results, r.seed, r.scale, r.relief, mode == Endless);
+        for (size_t i = 0; i < results.size(); ++i)
+            columns[i] = {results[i].h, results[i].biome};
+        Patch cpu(world, t, {}), accelerated(world, t, {}, columns);
+        for (size_t i = 0; i < cpu.stacks.size(); ++i)
+            check(cpu.stacks[i].base == accelerated.stacks[i].base &&
+                      cpu.stacks[i].biome == accelerated.stacks[i].biome,
+                  "GPU and CPU surface mismatch");
+        check(triangulate(world, cpu).size() == triangulate(world, accelerated).size(),
+              "GPU mesh changed geometry");
+    }
 }
 int main(int argc, char **argv) {
     try {
@@ -234,6 +283,7 @@ int main(int argc, char **argv) {
             SDL_DestroyWindow);
         check(bool(window), SDL_GetError());
         play(window.get());
+        testCompute(window.get());
         std::cout << "Vulkan gameplay integration passed\n";
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';

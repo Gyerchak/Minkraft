@@ -66,6 +66,9 @@ void Rules::read(const fs::path &path) {
         entries.erase(it);
     };
     field("gpuIndex", gpuIndex);
+    field("terrainGpu", terrainGpu);
+    field("workers", workers);
+    field("cacheMiB", cacheMiB);
     field("mode", mode);
     field("style", style);
     field("seed", seed);
@@ -148,13 +151,16 @@ void Rules::validate() const {
     if (!(f >= l && f <= h))                                                                                 \
     throw std::runtime_error("Setting out of range: " #f)
     RANGE(gpuIndex, -1, 255);
+    RANGE(terrainGpu, -2, 255);
+    RANGE(workers, 0, 64);
+    RANGE(cacheMiB, 0, 4096);
     RANGE(mode, 0, 3);
     RANGE(style, 0, 2);
     RANGE(radius, 10000, 100000000);
     RANGE(limit, 0, 1000000000);
     RANGE(flatHeight, Bottom + 1, Top - 10);
-    RANGE(distance, 4, 256);
-    RANGE(quality, 0, 2);
+    RANGE(distance, 4, MaxDistance);
+    RANGE(quality, 0, MaxQuality);
     RANGE(fov, 40, 105);
     RANGE(width, 640, 7680);
     RANGE(height, 360, 4320);

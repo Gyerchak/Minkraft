@@ -221,7 +221,7 @@ struct Game {
         auto clock = daylight(r, seconds);
         D eye = p.eyes();
         auto projection =
-            glm::perspectiveRH_ZO(glm::radians(float(r.fov)), c.w / c.h, .06f, float(r.distance * 18 + 1500));
+            glm::perspectiveRH_ZO(glm::radians(float(r.fov)), c.w / c.h, float(r.distance * 18 + 1500), .06f);
         projection[1][1] *= -1;
         Push push{};
         push.vp = projection * glm::lookAtRH(V{}, V(p.front()), V(0, 1, 0));

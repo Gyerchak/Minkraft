@@ -30,6 +30,7 @@ enum Block : uint8_t {
     Water,
     Bedrock
 };
+inline constexpr int MaxDistance = 1024, MaxQuality = 5, MaxStep = MaxDistance * 16 / 64;
 inline constexpr int Bottom = -1300, Top = 9000;
 inline constexpr std::array modes{"PLANET", "EARTH", "FLAT", "ENDLESS"};
 inline constexpr std::array styles{"CREATIVE", "SURVIVAL", "EXPLORER"};
@@ -44,7 +45,7 @@ struct Material {
     int light = 0;
 };
 struct Rules {
-    int gpuIndex = -1;
+    int gpuIndex = -1, terrainGpu = -1, workers = 0, cacheMiB = 64;
     int mode = Planet, style = Creative, seed = 35067, radius = 6371000, limit = 0, flatHeight = 15;
     int distance = 64, quality = 1, fov = 70, width = 1280, height = 720, uploads = 8, tileSize = 64;
     int dayMinutes = 48, seasonDays = 8, port = 27470, voice = 1;

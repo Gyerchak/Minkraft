@@ -1,0 +1,107 @@
+#version 450
+
+// Keep terrainNoise(), elevation and climate arithmetic in sync with src/world.cpp.
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer InputPoints { dvec4 points[]; };
+layout(std430, binding = 1) writeonly buffer OutputSurface { ivec2 results[]; };
+layout(push_constant) uniform Settings {
+    double scale;
+    double relief;
+    uint count;
+    uint seed;
+    uint endless;
+} settings;
+
+uint mixBits(uint n) {
+    n ^= n >> 16;
+    n *= 0x7feb352du;
+    n ^= n >> 15;
+    n *= 0x846ca68bu;
+    return n ^ (n >> 16);
+}
+
+double blend(double a, double b, double weight) {
+    precise double value = a + (b - a) * weight;
+    return value;
+}
+
+double row(uint x, uint yz, double weight) {
+    return blend(double(mixBits(x ^ yz)), double(mixBits((x + 73856093u) ^ yz)), weight);
+}
+
+double plane(uint x, uint y, uint t, dvec2 weight) {
+    return blend(row(x, y ^ t, weight.x), row(x, (y + 19349663u) ^ t, weight.x), weight.y);
+}
+
+double terrainNoise(dvec3 point, double wavelength, uint seed) {
+    precise dvec3 a = point / wavelength;
+    dvec3 b = floor(a);
+    precise dvec3 q = a - b;
+    q = q * q * (3.0lf - 2.0lf * q);
+    // generate() bounds the lattice coordinates to the signed 32-bit range.
+    uvec3 lattice = uvec3(ivec3(b)) * uvec3(73856093u, 19349663u, 83492791u);
+    precise double value = blend(plane(lattice.x, lattice.y, lattice.z ^ seed, q.xy),
+                                 plane(lattice.x, lattice.y, (lattice.z + 83492791u) ^ seed, q.xy),
+                                 q.z) * (2.0lf / 4294967296.0lf) - 1.0lf;
+    return value;
+}
+
+double noiseLayer(dvec3 point, double wave, uint salt) {
+    return terrainNoise(point, wave * settings.scale, settings.seed + salt);
+}
+
+int temperature(double lat, double height, double local, double region) {
+    precise double warmth = 1.0lf - abs(lat) / 88.0lf - max(0.0lf, height) * 0.00014lf +
+                            local * 0.15lf + region * 0.06lf;
+    return clamp(int(8.0lf * warmth), 0, 7);
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= settings.count) return;
+    dvec4 point = points[index];
+    dvec3 p = point.xyz;
+    precise double lat = point.w;
+    if (settings.endless != 0u)
+        lat = 39.0lf + terrainNoise(p, 92000.0lf, settings.seed) * 39.0lf;
+
+    precise double land = noiseLayer(p, 1450000.0lf, 1u) * 0.65lf +
+                          noiseLayer(p, 330000.0lf, 2u) * 0.28lf +
+                          noiseLayer(p, 62500.0lf, 3u) * 0.17lf + 0.085lf;
+    precise double hills = noiseLayer(p, 790.0lf, 6u) * 88.0lf +
+                           noiseLayer(p, 202.0lf, 7u) * 26.0lf +
+                           noiseLayer(p, 57.0lf, 8u) * 6.0lf +
+                           noiseLayer(p, 12.0lf, 9u) * 1.5lf;
+    precise double h = (land < 0.0lf ? land * 3200.0lf : land * 570.0lf) + hills;
+    precise double mountainMask = land * 6.0lf + 0.08lf;
+    double mountain = noiseLayer(p, 11000.0lf, 4u);
+    if (mountainMask > 0.0lf && mountain > -0.21lf) {
+        precise double ridge = max(0.0lf, mountain + 0.48lf * noiseLayer(p, 3100.0lf, 5u) - 0.28lf);
+        if (ridge > 0.0lf) {
+            double folds = 1.0lf - abs(noiseLayer(p, 1700.0lf, 10u));
+            h += min(1.0lf, mountainMask) * ridge * ridge * (330.0lf + 1350.0lf * folds);
+        }
+    }
+    h = clamp(h * settings.relief, -1299.0lf, 9000.0lf);
+    // Match std::round(), including negative halfway cases.
+    int elevation = int(h);
+    if (abs(h - double(elevation)) >= 0.5lf) elevation += h < 0.0lf ? -1 : 1;
+
+    int biome;
+    if (elevation < 3) {
+        biome = elevation < -650 ? 64 :
+                elevation < -14 ? (temperature(lat, h, noiseLayer(p, 82000.0lf, 15u),
+                                               noiseLayer(p, 1600.0lf, 18u)) < 4 ? 65 : 66) :
+                elevation < 0 ? 67 : 68;
+    } else if (elevation > 2600) {
+        biome = elevation > 4200 ? 71 : 70;
+    } else {
+        precise double moisture = 4.0lf + noiseLayer(p, 3700.0lf, 16u) * 4.5lf +
+                                  noiseLayer(p, 300.0lf, 17u) * 1.7lf;
+        int wetness = clamp(int(moisture), 0, 7);
+        biome = elevation > 2000 && wetness < 4 ? 69 :
+                temperature(lat, h, noiseLayer(p, 82000.0lf, 15u), noiseLayer(p, 1600.0lf, 18u)) * 8 + wetness;
+    }
+    results[index] = ivec2(elevation, biome);
+}

@@ -1,13 +1,16 @@
 #include "gpu.hpp"
+#include "compute/terrain_gpu.hpp"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -53,7 +56,7 @@ struct Adapter {
     VkPhysicalDeviceProperties props{};
     int index{}, family = -1;
     uint32_t timestampBits{};
-    bool hasBudget{};
+    bool hasBudget{}, terrainCapable{}, indirectCapable{};
     VkDeviceSize local{}, mappable{}, usage{}, budget{};
 
     void memory() {
@@ -102,6 +105,8 @@ struct Adapter {
              << " | local " << (local >> 20) << " MiB, mappable " << (mappable >> 20) << " MiB";
         if (hasBudget)
             text << ", used " << (usage >> 20) << " MiB, budget " << (budget >> 20) << " MiB";
+        if (terrainCapable)
+            text << " | FP64";
         if (family < 0)
             text << " | unavailable for rendering";
         return text.str();
@@ -123,6 +128,10 @@ std::vector<Adapter> adapters(VkInstance instance, VkSurfaceKHR surface) {
         };
         a.hasBudget = has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
         a.memory();
+        VkPhysicalDeviceFeatures available{};
+        vkGetPhysicalDeviceFeatures(gpu, &available);
+        a.terrainCapable = available.shaderFloat64;
+        a.indirectCapable = available.multiDrawIndirect && available.drawIndirectFirstInstance;
         if (a.props.apiVersion < VK_API_VERSION_1_3 || !has(VK_KHR_SWAPCHAIN_EXTENSION_NAME))
             continue;
         VkPhysicalDeviceDynamicRenderingFeatures dyn{};
@@ -162,7 +171,13 @@ struct Buffer {
     std::byte *ptr{};
 };
 constexpr uint32_t quadsPerBatch = 1u << 14;
+struct IndirectRecord {
+    VkDrawIndexedIndirectCommand command;
+    float xyz[3];
+};
+static_assert(sizeof(IndirectRecord) == 32 && offsetof(IndirectRecord, xyz) == 20);
 struct Page {
+    size_t group{};
     VkDeviceSize freeBytes{}, capacity{};
     Buffer buffer;
     std::map<VkDeviceSize, VkDeviceSize> holes;
@@ -172,12 +187,25 @@ struct Mesh {
     VkDeviceSize start{}, bytes{};
     bool quads{};
 };
+struct DrawGroup {
+    Page *page{};
+    uint32_t count{}, cursor{};
+    const Mesh *direct{};
+    const Draw *draw{};
+};
+struct BatchItem {
+    const Mesh *mesh;
+    const Draw *draw;
+    size_t group;
+};
+
 struct Frame {
     VkCommandBuffer cmd{};
     VkFence fence{};
     VkSemaphore ready{};
     VkDescriptorSet set{};
-    Buffer lightBuffer{};
+    Buffer lightBuffer{}, indirect{};
+    VkDeviceSize indirectBytes{};
     Mesh overlay{};
     bool measured{};
     std::vector<Mesh> retired;
@@ -204,7 +232,10 @@ struct Gpu::Impl {
     VkQueue queue{};
     VkCommandPool pool{};
     VkPipelineLayout layout{};
-    VkPipeline sky{}, land{}, hud{};
+    VkPipeline sky{}, land{}, batchPipeline{}, hud{};
+    uint32_t mdiThreshold{}, mdiCalls{};
+    std::vector<DrawGroup> groups;
+    std::vector<BatchItem> items;
     VkSwapchainKHR swap{};
     VkExtent2D size{};
     VkFormat format{};
@@ -248,10 +279,11 @@ struct Gpu::Impl {
                 release(p->buffer);
             for (auto &f : frames) {
                 release(f.lightBuffer);
+                release(f.indirect);
                 vkDestroyFence(device, f.fence, nullptr);
                 vkDestroySemaphore(device, f.ready, nullptr);
             }
-            for (auto p : {sky, land, hud})
+            for (auto p : {sky, land, batchPipeline, hud})
                 vkDestroyPipeline(device, p, nullptr);
             vkDestroyPipelineLayout(device, layout, nullptr);
             vkDestroyCommandPool(device, pool, nullptr);
@@ -285,8 +317,10 @@ struct Gpu::Impl {
         uint32_t bits = selected.timestampBits;
         timestampMask = bits ? UINT64_MAX >> (64 - bits) : 0;
         msPerTick = selected.props.limits.timestampPeriod * 1e-6;
-        stageTerrain = selected.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
-                       selected.mappable < selected.local / 2;
+        const char *forceStage = std::getenv("MINKRAFT_STAGE_TERRAIN");
+        stageTerrain = (forceStage && std::strcmp(forceStage, "1") == 0) ||
+                       (selected.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+                        selected.mappable < selected.local / 2);
         vkGetPhysicalDeviceMemoryProperties(gpu, &mem);
         float priority = 1;
         VkDeviceQueueCreateInfo q{};
@@ -301,6 +335,14 @@ struct Gpu::Impl {
         VkDeviceCreateInfo d{};
         d.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         d.pNext = &dyn;
+        VkPhysicalDeviceFeatures enabled{};
+        const char *mode = std::getenv("MINKRAFT_INDIRECT");
+        if (selected.indirectCapable && (!mode || std::strcmp(mode, "0") != 0)) {
+            enabled.multiDrawIndirect = VK_TRUE;
+            enabled.drawIndirectFirstInstance = VK_TRUE;
+            mdiThreshold = mode && !std::strcmp(mode, "1") ? 1u : 128u;
+        }
+        d.pEnabledFeatures = &enabled;
         d.queueCreateInfoCount = 1;
         d.pQueueCreateInfos = &q;
         d.enabledExtensionCount = 1;
@@ -712,7 +754,7 @@ struct Gpu::Impl {
             vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
         }
     }
-    VkShaderModule shader(std::string file) {
+    static std::filesystem::path resolveShader(const std::string &file) {
         std::error_code ec;
         auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
         auto shaderPath = exe.parent_path() / "shaders" / (file + ".spv");
@@ -720,7 +762,10 @@ struct Gpu::Impl {
         if (!std::filesystem::is_regular_file(shaderPath, ec))
             shaderPath = std::filesystem::path(MK_SHADER_DIR) / (file + ".spv");
 #endif
-        const auto path = shaderPath.string();
+        return shaderPath;
+    }
+    VkShaderModule shader(const std::string &file) {
+        const auto path = resolveShader(file).string();
         std::ifstream in(path, std::ios::binary | std::ios::ate);
         auto bytes = static_cast<std::streamoff>(in.tellg());
         if (bytes <= 0 || bytes % 4)
@@ -737,17 +782,22 @@ struct Gpu::Impl {
         return out;
     }
     void pipeline(VkPipeline &out, const std::string &name) {
-        bool terrain = name == "land";
-        VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
-        VkVertexInputAttributeDescription attrs[] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
-                                                     {1, 0, VK_FORMAT_R8G8B8A8_UNORM, 12},
-                                                     {2, 0, VK_FORMAT_R32_UINT, 16}};
+        bool batch = name == "batch";
+        bool terrain = name == "land" || batch;
+        VkVertexInputBindingDescription bindings[] = {
+            {0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX},
+            {1, sizeof(IndirectRecord), VK_VERTEX_INPUT_RATE_INSTANCE}};
+        VkVertexInputAttributeDescription attrs[] = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R8G8B8A8_UNORM, 12},
+            {2, 0, VK_FORMAT_R32_UINT, 16},
+            {3, 1, VK_FORMAT_R32G32B32_SFLOAT, offsetof(IndirectRecord, xyz)}};
         VkPipelineVertexInputStateCreateInfo vi{};
         vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
         if (name != "sky") {
-            vi.vertexBindingDescriptionCount = 1;
-            vi.pVertexBindingDescriptions = &binding;
-            vi.vertexAttributeDescriptionCount = 3;
+            vi.vertexBindingDescriptionCount = batch ? 2 : 1;
+            vi.pVertexBindingDescriptions = bindings;
+            vi.vertexAttributeDescriptionCount = batch ? 4 : 3;
             vi.pVertexAttributeDescriptions = attrs;
         }
         VkPipelineInputAssemblyStateCreateInfo ia{};
@@ -768,7 +818,7 @@ struct Gpu::Impl {
         ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
         ds.depthTestEnable = terrain || name == "sky";
         ds.depthWriteEnable = terrain;
-        ds.depthCompareOp = terrain ? VK_COMPARE_OP_LESS : VK_COMPARE_OP_LESS_OR_EQUAL;
+        ds.depthCompareOp = terrain ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_GREATER_OR_EQUAL;
         VkPipelineColorBlendAttachmentState a{};
         a.colorWriteMask = 15;
         a.blendEnable = name == "hud";
@@ -812,7 +862,7 @@ struct Gpu::Impl {
         ci.pDynamicState = &dyn;
         shaders[0].module = shader(name + ".vert");
         try {
-            shaders[1].module = shader(name + ".frag");
+            shaders[1].module = shader(batch ? "land.frag" : name + ".frag");
         } catch (...) {
             vkDestroyShaderModule(device, shaders[0].module, nullptr);
             throw;
@@ -849,12 +899,14 @@ struct Gpu::Impl {
             throw std::runtime_error("No compatible RGBA surface format");
         if (format != chosen.format) {
             format = chosen.format;
-            for (auto p : {&sky, &land, &hud}) {
+            for (auto p : {&sky, &land, &batchPipeline, &hud}) {
                 vkDestroyPipeline(device, *p, nullptr);
                 *p = {};
             }
             pipeline(sky, "sky");
             pipeline(land, "land");
+            if (mdiThreshold && std::filesystem::is_regular_file(resolveShader("batch.vert")))
+                pipeline(batchPipeline, "batch");
             pipeline(hud, "hud");
         }
         auto modes = enumerate<VkPresentModeKHR>(
@@ -902,6 +954,76 @@ struct Gpu::Impl {
         return true;
     }
 
+    // Build page groups in first-visible order. Direct geometry delimits runs,
+    // so actors and globe meshes remain in their original draw positions.
+    bool prepareIndirect(std::span<const Draw> draws, Frame &frame) {
+        if (!batchPipeline || draws.size() < mdiThreshold)
+            return false;
+        groups.clear();
+        items.clear();
+        size_t run = 0;
+        uint64_t records = 0;
+        for (const auto &d : draws) {
+            auto it = chunks.find(d.id);
+            if (it == chunks.end())
+                continue;
+            const auto &m = it->second;
+            if (!m.quads) {
+                groups.push_back({m.page, 0, 0, &m, &d});
+                run = groups.size();
+                continue;
+            }
+            auto &g = m.page->group;
+            if (g < run || g >= groups.size() || groups[g].page != m.page) {
+                g = groups.size();
+                groups.push_back({m.page});
+            }
+            const auto quads = m.bytes / (4 * sizeof(Vertex));
+            const auto count = uint32_t((quads + quadsPerBatch - 1) / quadsPerBatch);
+            records += count;
+            if (records > UINT32_MAX)
+                return false;
+            groups[g].count += count;
+            items.push_back({&m, &d, g});
+        }
+        if (items.size() < mdiThreshold)
+            return false;
+        const VkDeviceSize required = records * sizeof(IndirectRecord);
+        if (frame.indirectBytes < required) {
+            // The frame fence completed before recording, so this allocation
+            // cannot be referenced by an outstanding indirect submission.
+            auto capacity = std::bit_ceil(std::max<VkDeviceSize>(required, 4096));
+            auto replacement = makeBuffer(
+                capacity, false, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+            release(frame.indirect);
+            frame.indirect = replacement;
+            frame.indirectBytes = capacity;
+        }
+        uint32_t first = 0;
+        for (auto &g : groups) {
+            g.cursor = first;
+            first += g.count;
+        }
+        // Scatter stable runs into disjoint ranges. firstInstance fetches the
+        // offset at byte 20 of the same record, even on a split indirect call.
+        for (auto &item : items) {
+            const auto &m = *item.mesh;
+            auto &cursor = groups[item.group].cursor;
+            auto base = uint32_t(m.start / sizeof(Vertex));
+            const auto &p = item.draw->offset;
+            auto quads = uint32_t(m.bytes / (4 * sizeof(Vertex)));
+            while (quads) {
+                auto n = std::min(quads, quadsPerBatch);
+                IndirectRecord record{{6 * n, 1, 0, int32_t(base), cursor}, {p.x, p.y, p.z}};
+                std::memcpy(frame.indirect.ptr + sizeof(record) * cursor, &record, sizeof(record));
+                ++cursor;
+                base += 4 * n;
+                quads -= n;
+            }
+        }
+        return true;
+    }
+
     void draw(VkCommandBuffer cmd, Target &t, const Push &push, std::span<const Draw> draws, Mesh overlay) {
         transition(cmd, t.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -923,7 +1045,7 @@ struct Gpu::Impl {
         depth.imageView = t.depthView;
         depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        depth.clearValue.depthStencil.depth = 1;
+        depth.clearValue.depthStencil.depth = 0;
         depth.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         VkRenderingInfo ri{};
         ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
@@ -939,7 +1061,6 @@ struct Gpu::Impl {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &frames[next].set, 0,
                                 nullptr);
         vkCmdPushConstants(cmd, layout, stages, 0, sizeof(Push), &push);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, land);
         vkCmdBindIndexBuffer(cmd, quadIndices.handle, 0, VK_INDEX_TYPE_UINT16);
         Page *bound = nullptr;
         auto emit = [&](Mesh m) {
@@ -959,14 +1080,45 @@ struct Gpu::Impl {
                 vkCmdDrawIndexed(cmd, batch * 6, 1, 0, int32_t(first + 4 * q), 0);
             }
         };
-        for (auto &d : draws) {
-            auto it = chunks.find(d.id);
-            if (it == chunks.end())
-                continue;
-            vkCmdPushConstants(cmd, layout, stages, offsetof(Push, offset), 12, &d.offset);
-            emit(it->second);
+        mdiCalls = 0;
+        auto &frame = frames[next];
+        if (prepareIndirect(draws, frame)) {
+            VkDeviceSize zero = 0;
+            vkCmdBindVertexBuffers(cmd, 1, 1, &frame.indirect.handle, &zero);
+            VkPipeline current{};
+            for (const auto &g : groups) {
+                auto pipelineHandle = g.direct ? land : batchPipeline;
+                if (current != pipelineHandle) {
+                    current = pipelineHandle;
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, current);
+                }
+                if (g.direct) {
+                    vkCmdPushConstants(cmd, layout, stages, offsetof(Push, offset), 12, &g.draw->offset);
+                    emit(*g.direct);
+                    continue;
+                }
+                bound = g.page;
+                vkCmdBindVertexBuffers(cmd, 0, 1, &bound->buffer.handle, &zero);
+                uint32_t start = g.cursor - g.count;
+                while (start < g.cursor) {
+                    auto count = std::min(g.cursor - start, selected.props.limits.maxDrawIndirectCount);
+                    vkCmdDrawIndexedIndirect(cmd, frame.indirect.handle, sizeof(IndirectRecord) * start,
+                                             count, sizeof(IndirectRecord));
+                    ++mdiCalls;
+                    start += count;
+                }
+            }
+        } else {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, land);
+            for (auto &d : draws) {
+                auto it = chunks.find(d.id);
+                if (it == chunks.end())
+                    continue;
+                vkCmdPushConstants(cmd, layout, stages, offsetof(Push, offset), 12, &d.offset);
+                emit(it->second);
+            }
         }
-        // The sky at depth one fills only pixels not covered by opaque geometry.
+        // The sky at reversed depth zero fills only pixels not covered by opaque geometry.
         vkCmdPushConstants(cmd, layout, stages, offsetof(Push, offset), 16, &push.offset);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sky);
         vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -1149,6 +1301,24 @@ std::string Gpu::devices() {
         result += a.summary() + "\n";
     return result;
 }
+std::unique_ptr<TerrainGpu> Gpu::terrainDevice(int requested) const {
+    if (requested == -2) {
+        // Select a physically separate discrete card only. Do not spend the
+        // rendering card's frame budget or silently switch to a CPU driver.
+        std::optional<Adapter> best;
+        for (auto &a : adapters(impl->instance, impl->surface)) {
+            if (a.gpu == impl->gpu || !a.terrainCapable ||
+                a.props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+                continue;
+            if (!best || a.score() > best->score())
+                best = a;
+        }
+        if (!best)
+            return {};
+        requested = best->index;
+    }
+    return std::make_unique<TerrainGpu>(requested, impl->instance);
+}
 int Gpu::deviceIndex() const {
     return impl->selected.index;
 }
@@ -1182,6 +1352,9 @@ void Gpu::uploadQuads(uint64_t id, std::span<const Vertex> data) {
     if (data.size() % 4)
         throw std::invalid_argument("Incomplete terrain quad");
     impl->replace(id, data, true);
+}
+uint32_t Gpu::lastMdiCalls() const {
+    return impl->mdiCalls;
 }
 double Gpu::lastGpuMs() const {
     return impl->gpuMs;

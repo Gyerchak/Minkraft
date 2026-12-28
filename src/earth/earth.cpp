@@ -88,40 +88,26 @@ public:
         const double x = global_ ? pixelX - 0.5
                                  : std::clamp(pixelX - 0.5, 0.0, width_ - 1.0);
         const double y = std::clamp(pixelY - 0.5, 0.0, height_ - 1.0);
-        const int west = static_cast<int>(std::floor(x));
+        const int west = x < 0.0 ? static_cast<int>(std::floor(x)) : static_cast<int>(x);
         const int north = static_cast<int>(y);
         const int x0 = west < 0 ? west + width_ : west;
-        const int x1 = x0 + 1 < width_ ? x0 + 1 : (global_ ? 0 : x0);
-        const int y1 = std::min(north + 1, height_ - 1);
-        const int blockX = x0 / blockSize * blockSize;
-        const int blockY = north / blockSize * blockSize;
-        const int column = x0 - blockX;
-        const int row = north - blockY;
-
-        const auto& block = getBlock(blockX, blockY);
-        const float northwest = block.at(column, row);
-        const float southwest = block.at(column, y1 - blockY);
-        float northeast;
-        float southeast;
-        if (x1 == 0 && x0 != 0) {
-            const auto& easternBlock = getBlock(0, blockY);
-            northeast = easternBlock.at(0, row);
-            southeast = easternBlock.at(0, y1 - blockY);
-        } else {
-            northeast = block.at(x1 - blockX, row);
-            southeast = block.at(x1 - blockX, y1 - blockY);
+        const auto& cell = getCell(x0, north);
+        if (cell.valid == 0) {
+            return missing;
+        }
+        if (cell.zero) {
+            return 0.0;
         }
 
         const double dx = x - west;
         const double dy = y - north;
-        const std::array values{northwest, northeast, southwest, southeast};
         const std::array weights{(1.0 - dx) * (1.0 - dy), dx * (1.0 - dy),
                                  (1.0 - dx) * dy, dx * dy};
         double sum = 0.0;
         double usedWeight = 0.0;
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            if (std::isfinite(values[i]) && values[i] != noData_) {
-                sum += values[i] * weights[i];
+        for (std::size_t i = 0; i < cell.values.size(); ++i) {
+            if (cell.valid & (1u << i)) {
+                sum += cell.values[i] * weights[i];
                 usedWeight += weights[i];
             }
         }
@@ -129,6 +115,52 @@ public:
     }
 
 private:
+    struct Cell {
+        std::array<float, 4> values;
+        int x = -1;
+        int y = -1;
+        unsigned valid = 0;
+        bool zero = false;
+    };
+
+    // Meter-spaced world samples typically stay within the same pair of
+    // source rows and columns. Keep the four values and their NoData mask.
+    const Cell& getCell(int x, int y) {
+        if (cell_.x == x && cell_.y == y) {
+            return cell_;
+        }
+        const int x1 = x + 1 < width_ ? x + 1 : (global_ ? 0 : x);
+        const int y1 = std::min(y + 1, height_ - 1);
+        const int blockX = x / blockSize * blockSize;
+        const int blockY = y / blockSize * blockSize;
+        const int column = x - blockX;
+        const int row = y - blockY;
+        const auto& block = getBlock(blockX, blockY);
+
+        Cell next;
+        next.values[0] = block.at(column, row);
+        next.values[2] = block.at(column, y1 - blockY);
+        if (x1 == 0 && x != 0) {
+            const auto& eastern = getBlock(0, blockY);
+            next.values[1] = eastern.at(0, row);
+            next.values[3] = eastern.at(0, y1 - blockY);
+        } else {
+            next.values[1] = block.at(x1 - blockX, row);
+            next.values[3] = block.at(x1 - blockX, y1 - blockY);
+        }
+        for (std::size_t i = 0; i < next.values.size(); ++i) {
+            if (std::isfinite(next.values[i]) && next.values[i] != noData_) {
+                next.valid |= 1u << i;
+            }
+        }
+        next.x = x;
+        next.y = y;
+        next.zero = next.valid == 15 &&
+                    std::ranges::all_of(next.values, [](float value) { return value == 0.0f; });
+        cell_ = next;
+        return cell_;
+    }
+
     const Block& getBlock(int x, int y) {
         const std::size_t slot = (static_cast<std::size_t>(x / blockSize) * 16777619u +
                                   static_cast<std::size_t>(y / blockSize) * 2166136261u) %
@@ -160,6 +192,7 @@ private:
     int width_ = 0;
     int height_ = 0;
     float noData_ = missing;
+    Cell cell_;
     std::array<Block, cacheSize> cache_;
 };
 
